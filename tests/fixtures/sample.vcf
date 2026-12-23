@@ -1,0 +1,19 @@
+##fileformat=VCFv4.2
+##source=vcf-filter-test-fixture
+##INFO=<ID=AF,Number=A,Type=Float,Description="Allele Frequency">
+##INFO=<ID=DP,Number=1,Type=Integer,Description="Total Depth">
+##INFO=<ID=GENE,Number=1,Type=String,Description="Gene Symbol">
+##INFO=<ID=IMPACT,Number=1,Type=String,Description="Predicted Impact (HIGH, MODERATE, LOW, MODIFIER)">
+##INFO=<ID=CLNSIG,Number=1,Type=String,Description="Clinical Significance">
+##INFO=<ID=DB,Number=0,Type=Flag,Description="dbSNP membership">
+##FILTER=<ID=LowQual,Description="Low variant quality">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO
+chr17	43094464	rs80357906	G	A	99.5	PASS	AF=0.0001;DP=120;GENE=BRCA1;IMPACT=HIGH;CLNSIG=Pathogenic;DB
+chr17	7675088	rs28934576	C	T	85.0	PASS	AF=0.0008;DP=95;GENE=TP53;IMPACT=HIGH;CLNSIG=Likely_pathogenic;DB
+chr13	32339421	rs1801406	A	G	92.0	PASS	AF=0.32;DP=140;GENE=BRCA2;IMPACT=LOW;CLNSIG=Benign;DB
+chr7	117559590	rs113993960	ATCT	A	78.4	PASS	AF=0.015;DP=88;GENE=CFTR;IMPACT=MODERATE;CLNSIG=Pathogenic
+chr1	55051215	.	G	A,T	65.0	PASS	AF=0.002,0.18;DP=60;GENE=PCSK9;IMPACT=MODERATE;CLNSIG=Uncertain_significance
+chr2	178528149	.	C	G	12.5	LowQual	AF=0.0005;DP=14;GENE=TTN;IMPACT=MODERATE;CLNSIG=Uncertain_significance
+chr11	5227002	rs334	T	A	.	PASS	AF=0.004;DP=70;GENE=HBB;IMPACT=MODERATE;CLNSIG=Pathogenic;DB
+chr19	44908684	rs429358	T	C	54.0	PASS	DP=50;GENE=APOE;IMPACT=LOW
+chrX	154031370	.	G	GA	42.0	.	AF=0.0002;DP=35;GENE=MECP2;IMPACT=HIGH;CLNSIG=Likely_pathogenic
