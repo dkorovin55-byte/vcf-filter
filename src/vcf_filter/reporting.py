@@ -43,29 +43,29 @@ class ReportSummary:
     top_variants: tuple[ScoredVariant, ...] = ()
 
 
-def _variant_to_csv_row(item: ScoredVariant) -> dict[str, str]:
+def _variant_to_csv_row(item: ScoredVariant) -> tuple[str, ...]:
     ann = item.annotated
     var = ann.variant
-    return {
-        "chrom": var.chrom,
-        "pos": str(var.pos),
-        "id": var.variant_id or ".",
-        "ref": var.ref,
-        "alt": ",".join(var.alt) if var.alt else ".",
-        "variant_type": ann.variant_type,
-        "gene": ann.gene or ".",
-        "qual": "" if var.qual is None else f"{var.qual:g}",
-        "min_af": "" if var.min_af is None else f"{var.min_af:g}",
-        "filter": ";".join(var.filter_status) if var.filter_status else ".",
-        "impact": ann.impact or ".",
-        "clnsig": ann.clnsig or ".",
-        "depth": "" if ann.depth is None else str(ann.depth),
-        "in_dbsnp": "true" if ann.in_dbsnp else "false",
-        "actionable_gene": "true" if ann.is_actionable_gene else "false",
-        "score": f"{item.score:.2f}",
-        "tier": item.tier,
-        "reasons": "; ".join(item.reasons),
-    }
+    return (
+        var.chrom,
+        str(var.pos),
+        var.variant_id or ".",
+        var.ref,
+        ",".join(var.alt) if var.alt else ".",
+        ann.variant_type,
+        ann.gene or ".",
+        "" if var.qual is None else f"{var.qual:g}",
+        "" if ann.min_af is None else f"{ann.min_af:g}",
+        ";".join(var.filter_status) if var.filter_status else ".",
+        ann.impact or ".",
+        ann.clnsig or ".",
+        "" if ann.depth is None else str(ann.depth),
+        "true" if ann.in_dbsnp else "false",
+        "true" if ann.is_actionable_gene else "false",
+        f"{item.score:.2f}",
+        item.tier,
+        "; ".join(item.reasons),
+    )
 
 
 def _esc(value: object) -> str:
@@ -89,9 +89,10 @@ def render_html_report(
         filter_rows = f"""
         <section class="panel">
           <h2>Filtering Breakdown</h2>
-          <div class="grid-4">
+          <div class="grid-5">
             <div class="mini-stat"><span>Failed FILTER</span><strong>{filter_stats.failed_pass}</strong></div>
             <div class="mini-stat"><span>Failed QUAL</span><strong>{filter_stats.failed_qual}</strong></div>
+            <div class="mini-stat"><span>Failed GT</span><strong>{filter_stats.failed_genotype}</strong></div>
             <div class="mini-stat"><span>Failed AF</span><strong>{filter_stats.failed_af}</strong></div>
             <div class="mini-stat"><span>Failed CHROM</span><strong>{filter_stats.failed_chrom}</strong></div>
           </div>
@@ -110,7 +111,7 @@ def render_html_report(
         ann = item.annotated
         var = ann.variant
         alt_str = ",".join(var.alt) if var.alt else "."
-        af_str = "—" if var.min_af is None else f"{var.min_af:g}"
+        af_str = "—" if ann.min_af is None else f"{ann.min_af:g}"
         qual_str = "—" if var.qual is None else f"{var.qual:g}"
         reasons_str = "; ".join(item.reasons) if item.reasons else "—"
 
@@ -131,11 +132,18 @@ def render_html_report(
             "</tr>"
         )
 
-    table_body = (
-        "\n".join(rows_html)
-        if rows_html
-        else '<tr><td colspan="12" class="empty">No variants passed the selected filters.</td></tr>'
-    )
+    if top_n == 0:
+        subtitle_note = "Top-N table disabled (--top-n 0)"
+        table_heading = "Top Prioritized Variants (Disabled)"
+        table_body = '<tr><td colspan="12" class="empty">Top-N table disabled (--top-n 0).</td></tr>'
+    else:
+        subtitle_note = f"Showing Top-{top_n} prioritized variants"
+        table_heading = f"Top-{top_n} Prioritized Variants"
+        table_body = (
+            "\n".join(rows_html)
+            if rows_html
+            else '<tr><td colspan="12" class="empty">No variants passed the selected filters.</td></tr>'
+        )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -157,6 +165,7 @@ def render_html_report(
     header h1 {{ margin: 0 0 4px; font-size: 1.65rem; }}
     header p {{ margin: 0; color: var(--muted); font-size: 0.95rem; }}
     .grid-4 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }}
+    .grid-5 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }}
     .card, .panel {{
       background: var(--card); border: 1px solid var(--border); border-radius: 10px;
       padding: 16px 18px; margin-bottom: 18px;
@@ -189,7 +198,7 @@ def render_html_report(
   <div class="container">
     <header>
       <h1>VCF Variant Prioritization Report</h1>
-      <p>Source file: <code>{_esc(input_name)}</code> · Showing Top-{top_n} prioritized variants</p>
+      <p>Source file: <code>{_esc(input_name)}</code> · {subtitle_note}</p>
     </header>
 
     <div class="grid-4">
@@ -207,7 +216,7 @@ def render_html_report(
     </section>
 
     <section class="panel">
-      <h2>Top-{top_n} Prioritized Variants</h2>
+      <h2>{table_heading}</h2>
       <div class="table-wrap">
         <table>
           <thead>
@@ -237,7 +246,7 @@ def write_reports(
     top_n: int = 20,
     input_name: str = "input.vcf",
 ) -> ReportSummary:
-    """Stream scored variants to CSV while maintaining Top-N via heapq for HTML."""
+    """Stream scored variants to CSV via csv.writer while keeping Top-K in O(K) memory via heapq."""
     if top_n < 0:
         raise ValueError("top_n must be >= 0")
 
@@ -245,19 +254,19 @@ def write_reports(
     type_counts: Counter[str] = Counter()
     scored_count = 0
 
-    # Min-heap of (score, -index, ScoredVariant) keeps memory bounded to O(top_n).
+    # Min-heap of (score, -index, ScoredVariant) keeps memory O(top_n) and preserves input order on ties.
     top_heap: list[tuple[float, int, ScoredVariant]] = []
 
     csv_file = None
-    writer: csv.DictWriter[str] | None = None
+    writer = None
 
     try:
         if csv_path is not None:
             csv_target = Path(csv_path)
             csv_target.parent.mkdir(parents=True, exist_ok=True)
             csv_file = csv_target.open("w", encoding="utf-8", newline="")
-            writer = csv.DictWriter(csv_file, fieldnames=CSV_COLUMNS)
-            writer.writeheader()
+            writer = csv.writer(csv_file)
+            writer.writerow(CSV_COLUMNS)
 
         for idx, item in enumerate(scored_variants):
             scored_count += 1

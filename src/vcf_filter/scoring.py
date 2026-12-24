@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
@@ -7,9 +8,13 @@ from vcf_filter.annotation import AnnotatedVariant
 
 CLNSIG_WEIGHTS: dict[str, float] = {
     "pathogenic": 45.0,
+    "pathogenic/likely_pathogenic": 40.0,
     "likely_pathogenic": 35.0,
+    "conflicting_classifications_of_pathogenicity": 10.0,
+    "conflicting_interpretations_of_pathogenicity": 10.0,
     "uncertain_significance": 10.0,
     "likely_benign": -10.0,
+    "benign/likely_benign": -15.0,
     "benign": -20.0,
 }
 
@@ -19,6 +24,8 @@ IMPACT_WEIGHTS: dict[str, float] = {
     "LOW": 5.0,
     "MODIFIER": 0.0,
 }
+
+_CLNSIG_SPLIT_RE = re.compile(r"[|,/]+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,15 +49,40 @@ def assign_tier(score: float) -> str:
     return "LOW"
 
 
+def resolve_clnsig_weight(clnsig: str | None) -> float | None:
+    """Resolve exact and compound ClinVar CLNSIG terms to a deterministic weight."""
+    if not clnsig:
+        return None
+    if clnsig in CLNSIG_WEIGHTS:
+        return CLNSIG_WEIGHTS[clnsig]
+    if "conflicting" in clnsig:
+        return 10.0
+
+    tokens = [t.strip() for t in _CLNSIG_SPLIT_RE.split(clnsig) if t.strip()]
+    weights = [CLNSIG_WEIGHTS[t] for t in tokens if t in CLNSIG_WEIGHTS]
+    if not weights:
+        return None
+
+    has_pathogenic = any(w >= 35.0 for w in weights)
+    has_benign = any(w <= -10.0 for w in weights)
+    if has_pathogenic and has_benign:
+        return 10.0
+    if has_pathogenic:
+        return max(weights)
+    if has_benign:
+        return min(weights)
+    return max(weights)
+
+
 def score_variant(annotated: AnnotatedVariant) -> ScoredVariant:
-    """Compute a reproducible 0-100 priority score with per-factor reasons."""
+    """Compute a reproducible 0-100 biological triage score (QC metrics like QUAL stay in filters)."""
     score = 0.0
     reasons: list[str] = []
 
-    if annotated.clnsig and annotated.clnsig in CLNSIG_WEIGHTS:
-        pts = CLNSIG_WEIGHTS[annotated.clnsig]
-        score += pts
-        reasons.append(f"CLNSIG={annotated.clnsig} ({pts:+.0f})")
+    clnsig_pts = resolve_clnsig_weight(annotated.clnsig)
+    if clnsig_pts is not None:
+        score += clnsig_pts
+        reasons.append(f"CLNSIG={annotated.clnsig} ({clnsig_pts:+.0f})")
 
     if annotated.impact and annotated.impact in IMPACT_WEIGHTS:
         pts = IMPACT_WEIGHTS[annotated.impact]
@@ -58,32 +90,23 @@ def score_variant(annotated: AnnotatedVariant) -> ScoredVariant:
             score += pts
             reasons.append(f"IMPACT={annotated.impact} ({pts:+.0f})")
 
-    af = annotated.variant.min_af
+    af = annotated.min_af
     if af is None:
         score += 5.0
-        reasons.append("AF=missing (+5)")
+        reasons.append(f"{annotated.af_field}=missing (+5)")
     elif af < 0.001:
         score += 20.0
-        reasons.append(f"AF<0.001 ({af:g}, +20)")
+        reasons.append(f"{annotated.af_field}<0.001 ({af:g}, +20)")
     elif af < 0.01:
         score += 12.0
-        reasons.append(f"AF<0.01 ({af:g}, +12)")
+        reasons.append(f"{annotated.af_field}<0.01 ({af:g}, +12)")
     elif af < 0.05:
         score += 5.0
-        reasons.append(f"AF<0.05 ({af:g}, +5)")
-
-    qual = annotated.variant.qual
-    if qual is not None:
-        if qual >= 80.0:
-            score += 5.0
-            reasons.append("QUAL>=80 (+5)")
-        elif qual >= 50.0:
-            score += 3.0
-            reasons.append("QUAL>=50 (+3)")
+        reasons.append(f"{annotated.af_field}<0.05 ({af:g}, +5)")
 
     if annotated.is_actionable_gene:
-        score += 5.0
-        reasons.append(f"actionable_gene={annotated.gene} (+5)")
+        score += 10.0
+        reasons.append(f"actionable_gene={annotated.gene} (+10)")
 
     clamped = max(0.0, min(100.0, round(score, 2)))
     return ScoredVariant(

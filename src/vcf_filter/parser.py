@@ -1,41 +1,43 @@
 from __future__ import annotations
 
 import gzip
+import math
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TextIO
 
-from vcf_filter.models import Variant, VCFHeader
+from vcf_filter.models import Variant, VCFHeader, VCFParseError, parse_info
 
 REQUIRED_COLUMNS = ("#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO")
+GZIP_MAGIC = b"\x1f\x8b"
+
+__all__ = [
+    "REQUIRED_COLUMNS",
+    "VCFParseError",
+    "iter_variants",
+    "parse_header",
+    "parse_info",
+    "parse_variant_line",
+]
 
 
-class VCFParseError(ValueError):
-    """Raised when a VCF file or record violates the expected format."""
+def _is_gzip_file(path: Path) -> bool:
+    with path.open("rb") as raw:
+        return raw.read(2) == GZIP_MAGIC
 
 
 def _open_vcf(path: str | Path) -> TextIO:
     file_path = Path(path)
-    if file_path.suffix == ".gz":
+    if _is_gzip_file(file_path):
         return gzip.open(file_path, mode="rt", encoding="utf-8")
     return file_path.open(mode="r", encoding="utf-8")
 
 
-def parse_info(raw_info: str) -> dict[str, str | bool]:
-    """Parse VCF INFO column into a dictionary (flags map to True)."""
-    if not raw_info or raw_info == ".":
-        return {}
-
-    parsed: dict[str, str | bool] = {}
-    for entry in raw_info.split(";"):
-        if not entry:
-            continue
-        if "=" in entry:
-            key, value = entry.split("=", 1)
-            parsed[key] = value
-        else:
-            parsed[entry] = True
-    return parsed
+def _validate_header_columns(columns: tuple[str, ...]) -> None:
+    if len(columns) < 8 or columns[:8] != REQUIRED_COLUMNS:
+        raise VCFParseError(f"Unexpected VCF header columns: {columns[:8]}")
+    if len(columns) >= 9 and columns[8] != "FORMAT":
+        raise VCFParseError(f"Column 9 must be 'FORMAT', got '{columns[8]}'.")
 
 
 def parse_variant_line(line: str, line_num: int = 0) -> Variant:
@@ -50,7 +52,7 @@ def parse_variant_line(line: str, line_num: int = 0) -> Variant:
 
     try:
         pos = int(pos_raw)
-        if pos <= 0:
+        if pos < 0:
             raise ValueError
     except ValueError as exc:
         raise VCFParseError(f"Line {line_num}: invalid POS value '{pos_raw}'.") from exc
@@ -65,9 +67,14 @@ def parse_variant_line(line: str, line_num: int = 0) -> Variant:
             qual = float(qual_raw)
         except ValueError as exc:
             raise VCFParseError(f"Line {line_num}: invalid QUAL value '{qual_raw}'.") from exc
+        if not math.isfinite(qual) or qual < 0.0:
+            raise VCFParseError(
+                f"Line {line_num}: QUAL must be a finite non-negative number, got '{qual_raw}'."
+            )
 
     filter_status = () if filter_raw == "." else tuple(filter_raw.split(";"))
-    info = parse_info(info_raw)
+    format_str = fields[8] if len(fields) >= 9 and fields[8] != "." else None
+    samples = tuple(fields[9:]) if len(fields) >= 10 else ()
 
     return Variant(
         chrom=chrom,
@@ -77,7 +84,9 @@ def parse_variant_line(line: str, line_num: int = 0) -> Variant:
         alt=alt,
         qual=qual,
         filter_status=filter_status,
-        info=info,
+        raw_info=info_raw,
+        format_str=format_str,
+        samples=samples,
     )
 
 
@@ -103,8 +112,7 @@ def parse_header(path: str | Path) -> VCFHeader:
     if not columns:
         raise VCFParseError("Missing required #CHROM header line.")
 
-    if columns[:8] != REQUIRED_COLUMNS:
-        raise VCFParseError(f"Unexpected VCF header columns: {columns[:8]}")
+    _validate_header_columns(columns)
 
     samples = columns[9:] if len(columns) > 9 else ()
     return VCFHeader(
@@ -116,7 +124,7 @@ def parse_header(path: str | Path) -> VCFHeader:
 
 
 def iter_variants(path: str | Path) -> Iterator[Variant]:
-    """Stream Variant objects one by one from a .vcf or .vcf.gz file."""
+    """Stream Variant objects one by one from a .vcf, .vcf.gz, or .vcf.bgz file."""
     header_seen = False
 
     with _open_vcf(path) as handle:
@@ -127,6 +135,8 @@ def iter_variants(path: str | Path) -> Iterator[Variant]:
             if line.startswith("##"):
                 continue
             if line.startswith("#CHROM"):
+                columns = tuple(line.split("\t"))
+                _validate_header_columns(columns)
                 header_seen = True
                 continue
             if not header_seen:
@@ -134,3 +144,6 @@ def iter_variants(path: str | Path) -> Iterator[Variant]:
                     f"Line {line_num}: data record encountered before #CHROM header line."
                 )
             yield parse_variant_line(line, line_num=line_num)
+
+    if not header_seen:
+        raise VCFParseError("Missing required #CHROM header line.")

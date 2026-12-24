@@ -18,6 +18,7 @@
     header h1 { margin: 0 0 4px; font-size: 1.65rem; }
     header p { margin: 0; color: var(--muted); font-size: 0.95rem; }
     .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
+    .grid-5 { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
     .card, .panel {
       background: var(--card); border: 1px solid var(--border); border-radius: 10px;
       padding: 16px 18px; margin-bottom: 18px;
@@ -63,9 +64,10 @@
     
         <section class="panel">
           <h2>Filtering Breakdown</h2>
-          <div class="grid-4">
+          <div class="grid-5">
             <div class="mini-stat"><span>Failed FILTER</span><strong>2</strong></div>
             <div class="mini-stat"><span>Failed QUAL</span><strong>1</strong></div>
+            <div class="mini-stat"><span>Failed GT</span><strong>0</strong></div>
             <div class="mini-stat"><span>Failed AF</span><strong>2</strong></div>
             <div class="mini-stat"><span>Failed CHROM</span><strong>0</strong></div>
           </div>
@@ -89,10 +91,10 @@
             </tr>
           </thead>
           <tbody>
-            <tr><td>1</td><td><span class="badge tier-critical">CRITICAL</span></td><td><strong>100.0</strong></td><td>BRCA1</td><td><code>chr17:43094464</code></td><td><code>G→A</code></td><td>SNV</td><td>HIGH</td><td>pathogenic</td><td>0.0001</td><td>99.5</td><td class="reasons">CLNSIG=pathogenic (+45); IMPACT=HIGH (+25); AF&lt;0.001 (0.0001, +20); QUAL&gt;=80 (+5); actionable_gene=BRCA1 (+5)</td></tr>
-<tr><td>2</td><td><span class="badge tier-critical">CRITICAL</span></td><td><strong>90.0</strong></td><td>TP53</td><td><code>chr17:7675088</code></td><td><code>C→T</code></td><td>SNV</td><td>HIGH</td><td>likely_pathogenic</td><td>0.0008</td><td>85</td><td class="reasons">CLNSIG=likely_pathogenic (+35); IMPACT=HIGH (+25); AF&lt;0.001 (0.0008, +20); QUAL&gt;=80 (+5); actionable_gene=TP53 (+5)</td></tr>
-<tr><td>3</td><td><span class="badge tier-medium">MEDIUM</span></td><td><strong>45.0</strong></td><td>PCSK9</td><td><code>chr1:55051215</code></td><td><code>G→A,T</code></td><td>MULTIALLELIC</td><td>MODERATE</td><td>uncertain_significance</td><td>0.002</td><td>65</td><td class="reasons">CLNSIG=uncertain_significance (+10); IMPACT=MODERATE (+15); AF&lt;0.01 (0.002, +12); QUAL&gt;=50 (+3); actionable_gene=PCSK9 (+5)</td></tr>
-<tr><td>4</td><td><span class="badge tier-low">LOW</span></td><td><strong>13.0</strong></td><td>APOE</td><td><code>chr19:44908684</code></td><td><code>T→C</code></td><td>SNV</td><td>LOW</td><td>—</td><td>—</td><td>54</td><td class="reasons">IMPACT=LOW (+5); AF=missing (+5); QUAL&gt;=50 (+3)</td></tr>
+            <tr><td>1</td><td><span class="badge tier-critical">CRITICAL</span></td><td><strong>100.0</strong></td><td>BRCA1</td><td><code>chr17:43094464</code></td><td><code>G→A</code></td><td>SNV</td><td>HIGH</td><td>pathogenic</td><td>0.0001</td><td>99.5</td><td class="reasons">CLNSIG=pathogenic (+45); IMPACT=HIGH (+25); AF&lt;0.001 (0.0001, +20); actionable_gene=BRCA1 (+10)</td></tr>
+<tr><td>2</td><td><span class="badge tier-critical">CRITICAL</span></td><td><strong>90.0</strong></td><td>TP53</td><td><code>chr17:7675088</code></td><td><code>C→T</code></td><td>SNV</td><td>HIGH</td><td>likely_pathogenic</td><td>0.0008</td><td>85</td><td class="reasons">CLNSIG=likely_pathogenic (+35); IMPACT=HIGH (+25); AF&lt;0.001 (0.0008, +20); actionable_gene=TP53 (+10)</td></tr>
+<tr><td>3</td><td><span class="badge tier-medium">MEDIUM</span></td><td><strong>47.0</strong></td><td>PCSK9</td><td><code>chr1:55051215</code></td><td><code>G→A,T</code></td><td>MULTIALLELIC</td><td>MODERATE</td><td>uncertain_significance</td><td>0.002</td><td>65</td><td class="reasons">CLNSIG=uncertain_significance (+10); IMPACT=MODERATE (+15); AF&lt;0.01 (0.002, +12); actionable_gene=PCSK9 (+10)</td></tr>
+<tr><td>4</td><td><span class="badge tier-low">LOW</span></td><td><strong>10.0</strong></td><td>APOE</td><td><code>chr19:44908684</code></td><td><code>T→C</code></td><td>SNV</td><td>LOW</td><td>—</td><td>—</td><td>54</td><td class="reasons">IMPACT=LOW (+5); AF=missing (+5)</td></tr>
           </tbody>
         </table>
       </div>

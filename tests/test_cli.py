@@ -1,3 +1,4 @@
+import gzip
 from pathlib import Path
 
 from vcf_filter.cli import main
@@ -35,6 +36,38 @@ def test_cli_full_pipeline(tmp_path: Path, capsys):
     assert "Top variant: BRCA1" in captured.out
 
 
+def test_cli_gzip_custom_af_field_and_exclude_hom_ref(tmp_path: Path, capsys):
+    vcf_gz = tmp_path / "cohort.vcf.gz"
+    csv_out = tmp_path / "cohort.csv"
+    content = (
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+        "chr17\t43094464\t.\tG\tA\t99\tPASS\tAF=0.5;gnomAD_AF=0.0001;GENE=BRCA1;IMPACT=HIGH;CLNSIG=Pathogenic\tGT\t0/0\n"
+        "chr17\t7675088\t.\tC\tT\t95\tPASS\tAF=0.5;gnomAD_AF=0.0002;GENE=TP53;IMPACT=HIGH;CLNSIG=Likely_pathogenic\tGT\t0/1\n"
+    )
+    with gzip.open(vcf_gz, "wt", encoding="utf-8") as handle:
+        handle.write(content)
+
+    exit_code = main(
+        [
+            str(vcf_gz),
+            "--max-af",
+            "0.01",
+            "--af-field",
+            "gnomAD_AF",
+            "--exclude-hom-ref",
+            "--csv",
+            str(csv_out),
+        ]
+    )
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "2 scanned, 1 passed, 1 filtered" in out
+    assert "Top variant: TP53" in out
+    assert "0.0002" in csv_out.read_text(encoding="utf-8")
+
+
 def test_cli_missing_file(capsys):
     exit_code = main(["nonexistent_file.vcf"])
     assert exit_code == 1
@@ -54,3 +87,12 @@ def test_cli_malformed_vcf(tmp_path: Path, capsys):
     exit_code = main([str(bad_vcf)])
     assert exit_code == 2
     assert "VCF format error" in capsys.readouterr().err
+
+
+def test_cli_binary_non_utf8_file(tmp_path: Path, capsys):
+    binary_file = tmp_path / "corrupt.vcf"
+    binary_file.write_bytes(b"\x80\x81\x82\xff\xfe\xfd")
+
+    exit_code = main([str(binary_file)])
+    assert exit_code == 2
+    assert "Encoding error" in capsys.readouterr().err

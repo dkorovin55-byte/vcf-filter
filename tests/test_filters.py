@@ -2,7 +2,7 @@ from pathlib import Path
 from types import GeneratorType
 
 from vcf_filter.filters import FilterConfig, FilterStats, filter_variants
-from vcf_filter.parser import iter_variants
+from vcf_filter.parser import iter_variants, parse_variant_line
 
 SAMPLE_VCF = Path(__file__).parent / "fixtures" / "sample.vcf"
 
@@ -52,10 +52,39 @@ def test_missing_qual_and_af_flags():
     assert kept_genes == ["BRCA1", "TP53", "PCSK9", "HBB"]
 
 
-def test_chromosome_filter():
+def test_chromosome_filter_uses_frozenset_and_preserves_lazy_info():
     config = FilterConfig(chroms=("chr17",))
-    stats = FilterStats()
+    assert isinstance(config.chroms, frozenset)
 
-    kept = list(filter_variants(iter_variants(SAMPLE_VCF), config, stats=stats))
-    assert [v.gene for v in kept] == ["BRCA1", "TP53"]
+    variants = list(iter_variants(SAMPLE_VCF))
+    stats = FilterStats()
+    kept = list(filter_variants(variants, config, stats=stats))
+
+    assert len(kept) == 2
     assert stats.failed_chrom == 7
+    # Filtered-out variants never triggered lazy INFO parsing
+    non_chr17 = [v for v in variants if v.chrom != "chr17"]
+    assert all(v._info_cache is None for v in non_chr17)
+
+
+def test_custom_af_field_filter():
+    v_rare = parse_variant_line("chr1\t100\t.\tA\tG\t80\tPASS\tAF=0.5;gnomAD_AF=0.0002", 1)
+    v_common = parse_variant_line("chr1\t200\t.\tA\tG\t80\tPASS\tAF=0.5;gnomAD_AF=0.25", 2)
+
+    config = FilterConfig(max_af=0.01, af_field="gnomAD_AF")
+    kept = list(filter_variants([v_rare, v_common], config))
+    assert [v.pos for v in kept] == [100]
+
+
+def test_exclude_hom_ref_genotype_filter():
+    v_hom_ref = parse_variant_line("chr1\t100\t.\tA\tG\t90\tPASS\tAF=0.001\tGT\t0/0\t./.", 1)
+    v_het = parse_variant_line("chr1\t200\t.\tA\tG\t90\tPASS\tAF=0.001\tGT\t0/0\t0/1", 2)
+    v_no_gt = parse_variant_line("chr1\t300\t.\tA\tG\t90\tPASS\tAF=0.001", 3)
+
+    stats = FilterStats()
+    config = FilterConfig(exclude_hom_ref=True)
+    kept = list(filter_variants([v_hom_ref, v_het, v_no_gt], config, stats=stats))
+
+    assert [v.pos for v in kept] == [200, 300]
+    assert stats.failed_genotype == 1
+    assert v_hom_ref._info_cache is None

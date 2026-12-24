@@ -1,21 +1,44 @@
 from pathlib import Path
 from types import GeneratorType
 
-from vcf_filter.annotation import annotate_variants, classify_variant_type
+from vcf_filter.annotation import annotate_variant, annotate_variants, classify_variant_type
 from vcf_filter.filters import FilterConfig, filter_variants
-from vcf_filter.parser import iter_variants
-from vcf_filter.scoring import assign_tier, score_variants
+from vcf_filter.parser import iter_variants, parse_variant_line
+from vcf_filter.scoring import assign_tier, resolve_clnsig_weight, score_variant, score_variants
 
 SAMPLE_VCF = Path(__file__).parent / "fixtures" / "sample.vcf"
 
 
-def test_classify_variant_type():
+def test_classify_variant_type_including_vcf43_symbolic_alleles():
     assert classify_variant_type("G", ("A",)) == "SNV"
     assert classify_variant_type("ATCT", ("A",)) == "INDEL"
     assert classify_variant_type("G", ("GA",)) == "INDEL"
     assert classify_variant_type("AT", ("GC",)) == "MNV"
     assert classify_variant_type("G", ("A", "T")) == "MULTIALLELIC"
+    assert classify_variant_type("G", ("*",)) == "SPANNING_DEL"
+    assert classify_variant_type("N", ("<DEL>",)) == "SV"
+    assert classify_variant_type("G", ("G]chr17:198982]",)) == "BND"
     assert classify_variant_type("G", ()) == "UNKNOWN"
+
+
+def test_snpeff_ann_fallback_and_highest_impact_selection():
+    line = (
+        "chr17\t43094464\t.\tG\tA\t99\tPASS\t"
+        "gnomAD_AF=0.0001;CLNSIG=Pathogenic/Likely_pathogenic;"
+        "ANN=A|synonymous_variant|LOW|BRCA1|ENSG001,A|stop_gained|HIGH|BRCA1|ENSG001"
+    )
+    variant = parse_variant_line(line, 1)
+    annotated = annotate_variant(variant, af_field="gnomAD_AF")
+
+    assert annotated.gene == "BRCA1"
+    assert annotated.impact == "HIGH"
+    assert annotated.is_actionable_gene is True
+    assert annotated.min_af == 0.0001
+
+    scored = score_variant(annotated)
+    # 40 (Pathogenic/Likely_pathogenic) + 25 (HIGH) + 20 (AF<0.001) + 10 (ACMG actionable) = 95
+    assert scored.score == 95.0
+    assert scored.tier == "CRITICAL"
 
 
 def test_scoring_is_streaming_generator():
@@ -39,9 +62,9 @@ def test_scoring_and_ranking_on_filtered_sample():
     assert brca1.tier == "CRITICAL"
     assert tp53.score == 90.0
     assert tp53.tier == "CRITICAL"
-    assert pcsk9.score == 45.0
+    assert pcsk9.score == 47.0
     assert pcsk9.tier == "MEDIUM"
-    assert apoe.score == 13.0
+    assert apoe.score == 10.0
     assert apoe.tier == "LOW"
 
 
@@ -52,6 +75,15 @@ def test_benign_variant_clamped_to_zero():
     assert brca2.score == 0.0
     assert brca2.tier == "LOW"
     assert any("benign" in r for r in brca2.reasons)
+
+
+def test_compound_clinvar_clnsig_resolution():
+    assert resolve_clnsig_weight("pathogenic/likely_pathogenic") == 40.0
+    assert resolve_clnsig_weight("benign/likely_benign") == -15.0
+    assert resolve_clnsig_weight("conflicting_classifications_of_pathogenicity") == 10.0
+    assert resolve_clnsig_weight("pathogenic|drug_response") == 45.0
+    assert resolve_clnsig_weight("pathogenic|benign") == 10.0
+    assert resolve_clnsig_weight("not_provided") is None
 
 
 def test_assign_tier_boundaries():
