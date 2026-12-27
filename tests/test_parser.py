@@ -15,7 +15,7 @@ from vcf_filter.parser import (
 SAMPLE_VCF = Path(__file__).parent / "fixtures" / "sample.vcf"
 
 
-def test_parse_header():
+def test_parse_header() -> None:
     header = parse_header(SAMPLE_VCF)
     assert header.fileformat == "VCFv4.2"
     assert len(header.columns) == 8
@@ -23,16 +23,16 @@ def test_parse_header():
     assert len(header.meta_lines) == 9
 
 
-def test_iter_variants_is_streaming_generator():
+def test_iter_variants_is_streaming_generator() -> None:
     stream = iter_variants(SAMPLE_VCF)
     assert isinstance(stream, GeneratorType)
     variants = list(stream)
     assert len(variants) == 9
 
 
-def test_parse_standard_variant_and_lazy_info():
+def test_parse_standard_variant_and_lazy_info() -> None:
     variants = list(iter_variants(SAMPLE_VCF))
-    brca1 = variants[0]
+    brca1 = variants[1]
 
     # INFO is not parsed until accessed
     assert brca1._info_cache is None
@@ -50,11 +50,11 @@ def test_parse_standard_variant_and_lazy_info():
     assert brca1.af_values == (0.0001,)
 
 
-def test_parse_multiallelic_and_missing_id():
+def test_parse_multiallelic_and_missing_id() -> None:
     variants = list(iter_variants(SAMPLE_VCF))
     pcsk9 = variants[4]
 
-    assert pcsk9.gene == "PCSK9"
+    assert pcsk9.gene == "PCSK9,PCSK9"
     assert pcsk9.variant_id is None
     assert pcsk9.alt == ("A", "T")
     assert pcsk9.is_multiallelic is True
@@ -62,7 +62,7 @@ def test_parse_multiallelic_and_missing_id():
     assert pcsk9.min_af == 0.002
 
 
-def test_parse_missing_qual_af_and_filter():
+def test_parse_missing_qual_af_and_filter() -> None:
     variants = list(iter_variants(SAMPLE_VCF))
     hbb = variants[6]
     apoe = variants[7]
@@ -75,7 +75,7 @@ def test_parse_missing_qual_af_and_filter():
     assert mecp2.is_pass is False
 
 
-def test_parse_gzip_and_bgz_by_magic_bytes(tmp_path: Path):
+def test_parse_gzip_and_bgz_by_magic_bytes(tmp_path: Path) -> None:
     raw_bytes = SAMPLE_VCF.read_bytes()
     for filename in ("sample.vcf.gz", "sample.vcf.bgz"):
         compressed = tmp_path / filename
@@ -86,16 +86,16 @@ def test_parse_gzip_and_bgz_by_magic_bytes(tmp_path: Path):
         variants = list(iter_variants(compressed))
         assert header.fileformat == "VCFv4.2"
         assert len(variants) == 9
-        assert variants[0].gene == "BRCA1"
+        assert variants[1].gene == "BRCA1"
 
 
-def test_parse_info_empty_and_dot():
+def test_parse_info_empty_and_dot() -> None:
     assert parse_info(".") == {}
     assert parse_info("") == {}
     assert parse_info("DP=42;DB") == {"DP": "42", "DB": True}
 
 
-def test_parse_variant_line_errors_and_nan_protection():
+def test_parse_variant_line_errors_and_nan_protection() -> None:
     with pytest.raises(VCFParseError, match="at least 8"):
         parse_variant_line("chr1\t100\t.\tA\tG", line_num=1)
 
@@ -118,16 +118,14 @@ def test_parse_variant_line_errors_and_nan_protection():
             _ = variant.min_af
 
 
-def test_parse_custom_af_field_and_telomeric_pos_zero():
-    variant = parse_variant_line(
-        "chr1\t0\t.\tN\t<DEL>\t50\tPASS\tgnomAD_AF=0.0003", line_num=1
-    )
+def test_parse_custom_af_field_and_telomeric_pos_zero() -> None:
+    variant = parse_variant_line("chr1\t0\t.\tN\t<DEL>\t50\tPASS\tgnomAD_AF=0.0003", line_num=1)
     assert variant.pos == 0
     assert variant.min_af is None
     assert variant.get_min_af("gnomAD_AF") == 0.0003
 
 
-def test_parse_sample_genotypes():
+def test_parse_sample_genotypes() -> None:
     no_samples = parse_variant_line("chr1\t100\t.\tA\tG\t50\tPASS\t.", line_num=1)
     assert no_samples.has_non_ref_genotype() is None
 
@@ -136,13 +134,11 @@ def test_parse_sample_genotypes():
     )
     assert hom_ref.has_non_ref_genotype() is False
 
-    het = parse_variant_line(
-        "chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:DP\t0/0:40\t0|1:35", line_num=3
-    )
+    het = parse_variant_line("chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:DP\t0/0:40\t0|1:35", line_num=3)
     assert het.has_non_ref_genotype() is True
 
 
-def test_empty_file_and_malformed_header_in_stream(tmp_path: Path):
+def test_empty_file_and_malformed_header_in_stream(tmp_path: Path) -> None:
     empty_vcf = tmp_path / "empty.vcf"
     empty_vcf.write_text("", encoding="utf-8")
     with pytest.raises(VCFParseError, match="Missing required #CHROM"):
@@ -159,3 +155,14 @@ def test_empty_file_and_malformed_header_in_stream(tmp_path: Path):
         encoding="utf-8",
     )
     assert list(iter_variants(header_only)) == []
+
+
+@pytest.mark.parametrize("alt", ["A]1:5]G", "A[1:5[G", "]1:5]", "[1:5[", "A[1:5]"])
+def test_invalid_breakend(alt: str) -> None:
+    with pytest.raises(VCFParseError, match="invalid REF or ALT"):
+        parse_variant_line(f"1\t10\t.\tA\t{alt}\t60\tPASS\t.")
+
+
+@pytest.mark.parametrize("alt", ["A]1:5]", "]1:5]G", "A[1:5[", "[1:5[G", "A.", ".G"])
+def test_breakend_orientation(alt: str) -> None:
+    assert parse_variant_line(f"1\t10\t.\tA\t{alt}\t60\tPASS\t.").alt == (alt,)

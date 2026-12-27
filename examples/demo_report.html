@@ -26,7 +26,7 @@
     .card span { display: block; color: var(--muted); font-size: 0.85rem; }
     .card strong { display: block; font-size: 1.6rem; margin-top: 4px; }
     .panel h2 { margin: 0 0 12px; font-size: 1.05rem; }
-    .mini-stat {
+    .mini-stat { gap: 10px; overflow-wrap: anywhere; flex-wrap: wrap;
       display: flex; justify-content: space-between; align-items: center;
       padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
     }
@@ -34,7 +34,7 @@
     table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
     th, td { padding: 10px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
     th { background: #f1f5f9; font-weight: 600; color: #334155; }
-    td.reasons { white-space: normal; min-width: 240px; color: #475569; font-size: 0.82rem; }
+    td:last-child { white-space: normal; min-width: 240px; color: #475569; font-size: 0.82rem; }
     td.empty { text-align: center; color: var(--muted); padding: 24px; }
     code { background: #f1f5f9; padding: 2px 5px; border-radius: 4px; font-size: 0.84rem; }
     .badge {
@@ -51,28 +51,17 @@
   <div class="container">
     <header>
       <h1>VCF Variant Prioritization Report</h1>
-      <p>Source file: <code>sample.vcf</code> · Showing Top-20 prioritized variants</p>
+      <p>Source file: <code>sample.vcf</code> · Deterministic triage heuristic · no clinical classification</p>
     </header>
 
     <div class="grid-4">
-      <div class="card"><span>Total Variants Scanned</span><strong>9</strong></div>
-      <div class="card"><span>Passed Filters</span><strong>4</strong></div>
-      <div class="card"><span>Filtered Out</span><strong>5</strong></div>
-      <div class="card"><span>Critical / High Priority</span><strong>2</strong></div>
+      <div class="card"><span>Records scanned</span><strong>9</strong></div>
+      <div class="card"><span>Records passing</span><strong>4</strong></div>
+      <div class="card"><span>Records rejected</span><strong>5</strong></div>
+      <div class="card"><span>Critical / high ALTs</span><strong>2</strong></div>
     </div>
 
-    
-        <section class="panel">
-          <h2>Filtering Breakdown</h2>
-          <div class="grid-5">
-            <div class="mini-stat"><span>Failed FILTER</span><strong>2</strong></div>
-            <div class="mini-stat"><span>Failed QUAL</span><strong>1</strong></div>
-            <div class="mini-stat"><span>Failed GT</span><strong>0</strong></div>
-            <div class="mini-stat"><span>Failed AF</span><strong>2</strong></div>
-            <div class="mini-stat"><span>Failed CHROM</span><strong>0</strong></div>
-          </div>
-        </section>
-        
+    <section class="panel"><h2>Run configuration</h2><div class="grid-4"><div class="mini-stat"><span>Tool</span><strong>0.3.0</strong></div><div class="mini-stat"><span>Score model</span><strong>2.0</strong></div><div class="mini-stat"><span>Format</span><strong>VCFv4.2</strong></div><div class="mini-stat"><span>Reference</span><strong>unspecified</strong></div><div class="mini-stat"><span>AF source</span><strong>AF</strong></div><div class="mini-stat"><span>Min QUAL</span><strong>30.0</strong></div><div class="mini-stat"><span>Max AF</span><strong>0.01</strong></div><div class="mini-stat"><span>Keep missing QUAL</span><strong>False</strong></div><div class="mini-stat"><span>Keep missing AF</span><strong>True</strong></div><div class="mini-stat"><span>PASS only</span><strong>True</strong></div><div class="mini-stat"><span>Require called ALT if GT</span><strong>False</strong></div><div class="mini-stat"><span>Strict</span><strong>True</strong></div><div class="mini-stat"><span>Chromosomes</span><strong>all</strong></div><div class="mini-stat"><span>Panel</span><strong>ACMG SF v3.2 subset</strong></div><div class="mini-stat"><span>Gene symbols</span><strong>APC, APOB, BRCA1, BRCA2, FBN1, LDLR, LMNA, MLH1, MSH2, MSH6, MYH7, PALB2, PCSK9, PMS2, PTEN, RYR1, SCN5A, TP53</strong></div><div class="mini-stat"><span>Annotations</span><strong>INFO / ANN / CSQ / GENEINFO</strong></div></div></section><section class="panel"><h2>Records · first rejection</h2><div class="grid-4"><div class="mini-stat"><span>Failed CHROM</span><strong>0</strong></div><div class="mini-stat"><span>Failed FILTER</span><strong>2</strong></div><div class="mini-stat"><span>Failed QUAL</span><strong>1</strong></div><div class="mini-stat"><span>No reportable ALT</span><strong>0</strong></div><div class="mini-stat"><span>Failed GT</span><strong>0</strong></div><div class="mini-stat"><span>Failed AF</span><strong>2</strong></div></div></section><section class="panel"><h2>Alleles</h2><div class="grid-4"><div class="mini-stat"><span>Evaluated for AF</span><strong>7</strong></div><div class="mini-stat"><span>Passed</span><strong>4</strong></div><div class="mini-stat"><span>Missing AF</span><strong>1</strong></div><div class="mini-stat"><span>Unresolved (passed)</span><strong>0</strong></div></div></section>
 
     <section class="panel">
       <h2>Priority Tier Distribution</h2>
@@ -80,21 +69,21 @@
     </section>
 
     <section class="panel">
-      <h2>Top-20 Prioritized Variants</h2>
+      <h2>Top-20 Prioritized Alleles</h2>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>#</th><th>Tier</th><th>Score</th><th>Gene</th><th>Locus</th>
-              <th>Change</th><th>Type</th><th>Impact</th><th>ClinVar</th>
-              <th>Min AF</th><th>QUAL</th><th>Score Breakdown</th>
+              <th>Change</th><th>Type</th><th>Impact</th><th>Source / transcript</th><th>ClinVar</th>
+              <th>ALT AF</th><th>QUAL</th><th>Score Breakdown</th>
             </tr>
           </thead>
           <tbody>
-            <tr><td>1</td><td><span class="badge tier-critical">CRITICAL</span></td><td><strong>100.0</strong></td><td>BRCA1</td><td><code>chr17:43094464</code></td><td><code>G→A</code></td><td>SNV</td><td>HIGH</td><td>pathogenic</td><td>0.0001</td><td>99.5</td><td class="reasons">CLNSIG=pathogenic (+45); IMPACT=HIGH (+25); AF&lt;0.001 (0.0001, +20); actionable_gene=BRCA1 (+10)</td></tr>
-<tr><td>2</td><td><span class="badge tier-critical">CRITICAL</span></td><td><strong>90.0</strong></td><td>TP53</td><td><code>chr17:7675088</code></td><td><code>C→T</code></td><td>SNV</td><td>HIGH</td><td>likely_pathogenic</td><td>0.0008</td><td>85</td><td class="reasons">CLNSIG=likely_pathogenic (+35); IMPACT=HIGH (+25); AF&lt;0.001 (0.0008, +20); actionable_gene=TP53 (+10)</td></tr>
-<tr><td>3</td><td><span class="badge tier-medium">MEDIUM</span></td><td><strong>47.0</strong></td><td>PCSK9</td><td><code>chr1:55051215</code></td><td><code>G→A,T</code></td><td>MULTIALLELIC</td><td>MODERATE</td><td>uncertain_significance</td><td>0.002</td><td>65</td><td class="reasons">CLNSIG=uncertain_significance (+10); IMPACT=MODERATE (+15); AF&lt;0.01 (0.002, +12); actionable_gene=PCSK9 (+10)</td></tr>
-<tr><td>4</td><td><span class="badge tier-low">LOW</span></td><td><strong>10.0</strong></td><td>APOE</td><td><code>chr19:44908684</code></td><td><code>T→C</code></td><td>SNV</td><td>LOW</td><td>—</td><td>—</td><td>54</td><td class="reasons">IMPACT=LOW (+5); AF=missing (+5)</td></tr>
+            <tr><td>1</td><td><span class="badge tier-critical">CRITICAL</span></td><td>100.0</td><td>BRCA1</td><td>chr17:43094464</td><td>G→A (#1)</td><td>SNV</td><td>HIGH</td><td>INFO</td><td>pathogenic</td><td>0.0001</td><td>99.5</td><td>CLNSIG=pathogenic (+45); IMPACT=HIGH (+25); AF&lt;0.001 (0.0001, +20); panel_gene=BRCA1 (+10)</td></tr>
+<tr><td>2</td><td><span class="badge tier-critical">CRITICAL</span></td><td>90.0</td><td>TP53</td><td>chr17:7675088</td><td>C→T (#1)</td><td>SNV</td><td>HIGH</td><td>INFO</td><td>likely_pathogenic</td><td>0.0008</td><td>85.0</td><td>CLNSIG=likely_pathogenic (+35); IMPACT=HIGH (+25); AF&lt;0.001 (0.0008, +20); panel_gene=TP53 (+10)</td></tr>
+<tr><td>3</td><td><span class="badge tier-medium">MEDIUM</span></td><td>47.0</td><td>PCSK9</td><td>chr1:55051215</td><td>G→A (#1)</td><td>SNV</td><td>MODERATE</td><td>INFO</td><td>uncertain_significance</td><td>0.002</td><td>65.0</td><td>CLNSIG=uncertain_significance (+10); IMPACT=MODERATE (+15); AF&lt;0.01 (0.002, +12); panel_gene=PCSK9 (+10)</td></tr>
+<tr><td>4</td><td><span class="badge tier-low">LOW</span></td><td>5.0</td><td>APOE</td><td>chr19:44908684</td><td>T→C (#1)</td><td>SNV</td><td>LOW</td><td>INFO</td><td>—</td><td>—</td><td>54.0</td><td>IMPACT=LOW (+5); AF=missing (+0)</td></tr>
           </tbody>
         </table>
       </div>

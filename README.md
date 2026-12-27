@@ -1,134 +1,128 @@
-# VCF Filtering & Annotation CLI
+# vcf-filter
 
-![CI](https://github.com/dkorovin55-byte/vcf-filter/actions/workflows/ci.yml/badge.svg)
-![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![Dependencies](https://img.shields.io/badge/runtime%20dependencies-0-brightgreen)
-![License](https://img.shields.io/badge/license-MIT-lightgrey)
+[![CI](https://github.com/dkorovin55-byte/vcf-filter/actions/workflows/ci.yml/badge.svg)](https://github.com/dkorovin55-byte/vcf-filter/actions/workflows/ci.yml)
 
-A memory-efficient, zero-dependency Python CLI tool for streaming genomic VCF variant parsing, configurable filtering, functional annotation, deterministic prioritization, and CSV/HTML reporting.
+**v0.3.0 · Python 3.10+ · MIT · zero runtime dependencies**
 
-## Key Engineering Highlights
+Stream VCF 4.2/4.3 files, filter individual alternate alleles, extract existing SnpEff, VEP and ClinVar annotations, and produce a CSV plus a self-contained HTML shortlist. Designed for learning, exploration and reproducible triage. Scores have no clinical validation.
 
-- **Streaming Architecture (`O(K)` memory):** Reads `.vcf`, `.vcf.gz`, and `.vcf.bgz` files (detected via gzip magic bytes `\x1f\x8b`) line by line using Python generators (`yield`) and streams filtered records directly to CSV via `csv.writer` without loading the file into RAM (`O(1)` memory relative to input size `N`).
-- **Lazy `INFO` Parsing:** Defers parsing the `INFO` dictionary until a record survives cheap `CHROM`, `FILTER`, `QUAL`, and genotype (`GT`) checks.
-- **Bounded Top-K Selection:** Maintains a `heapq` min-heap in `O(N log K)` time and `O(K)` space (`K = --top-n`) with deterministic input-order tie-breaking for the HTML report.
-- **Zero Runtime Dependencies:** Built exclusively on the Python standard library (`dataclasses`, `gzip`, `csv`, `heapq`, `argparse`, `html`) with `slots=True` immutable models and full type hints.
-- **Bioinformatics & Edge-Case Hardening:** Supports SnpEff `INFO/ANN` fallback, compound ClinVar `CLNSIG` values, customizable population frequency fields (`--af-field`), hom-ref genotype exclusion (`--exclude-hom-ref`), VCF 4.2/4.3 symbolic alleles (`*`, `<DEL>`, `BND`), strict `NaN`/`inf` rejection, and XSS-safe HTML escaping.
-- **Automated Testing & CI:** 35 `pytest` unit and integration tests running automatically via GitHub Actions across Python 3.10–3.12.
+**One result per ALT.** Consider `ALT=G,T`, `AF=0.7,0.0001` and `GT=0/1` in a single sample. With `--max-af 0.01 --exclude-hom-ref` neither ALT passes. G is common and T has no carrier. No combination of G's impact and T's frequency can enter the report.
 
-## Project Structure
+See [migration notes](CHANGELOG.md) for changes since 0.2.0 and [the sample report](examples/demo_report.html) for a local HTML example.
 
-```text
-vcf-filter/
-├── src/vcf_filter/
-│   ├── models.py       # Immutable slotted dataclasses with lazy INFO & GT helpers
-│   ├── parser.py       # Streaming .vcf / .vcf.gz / .vcf.bgz parser with format & NaN guards
-│   ├── filters.py      # O(1) chrom lookup, AF-field, GT & QC filtering + FilterStats
-│   ├── annotation.py   # VCF 4.3 allele typing, SnpEff ANN parser & ACMG SF v3.2 panel
-│   ├── scoring.py      # Deterministic 0–100 biological triage score + compound CLNSIG
-│   ├── reporting.py    # Streaming csv.writer & heapq Top-K self-contained HTML report
-│   └── cli.py          # argparse CLI entry point and structured error handling
-├── tests/              # 35 unit & CLI integration tests + synthetic sample.vcf fixture
-├── examples/           # Demo HTML report output
-└── .github/workflows/  # GitHub Actions CI pipeline
-```
+## Quick start
 
-## Installation
+From a source archive, start inside the extracted project. To clone the repository first, use `git clone https://github.com/dkorovin55-byte/vcf-filter.git` and `cd vcf-filter`.
 
-```bash
-git clone [https://github.com/dkorovin55-byte/vcf-filter.git](https://github.com/dkorovin55-byte/vcf-filter.git)
-cd vcf-filter
+~~~bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
-```
+python -m pip install .
+vcf-filter --version
+vcf-filter tests/fixtures/sample.vcf --strict --min-qual 30 --max-af 0.01 \
+  --pass-only --csv results.csv --html report.html
+~~~
 
-## Usage
-
-```bash
-vcf-filter tests/fixtures/sample.vcf \
-  --min-qual 30 \
-  --max-af 0.01 \
-  --pass-only \
-  --top-n 20 \
-  --csv results.csv \
-  --html report.html
-```
-
-Example with a compressed cohort VCF using gnomAD allele frequencies and excluding `0/0` / `./.` genotypes:
-
-```bash
-vcf-filter cohort.vcf.bgz \
-  --min-qual 30 \
-  --max-af 0.01 \
-  --af-field gnomAD_AF \
-  --pass-only \
-  --exclude-hom-ref \
-  --csv cohort_filtered.csv \
-  --html cohort_report.html
-```
-
-Example console output:
-
-```text
+~~~text
 Processed sample.vcf: 9 scanned, 4 passed, 5 filtered.
+Alleles: 7 evaluated for AF, 1 missing AF, 4 passed.
 Top variant: BRCA1 (score=100.0, tier=CRITICAL)
 CSV report saved to:  results.csv
 HTML report saved to: report.html
-```
+~~~
 
-### CLI Options
+Try the second fixture to see ANN, CSQ and carrier filtering together.
 
-| Flag | Description | Default |
-| :--- | :--- | :--- |
-| `input` | Path to `.vcf`, `.vcf.gz`, or `.vcf.bgz` file | Required |
-| `--min-qual FLOAT` | Minimum `QUAL` threshold (rejects negative/`NaN`/`inf` values) | `None` |
-| `--max-af FLOAT` | Maximum allele frequency (`0.0–1.0`, uses `min` for multiallelic sites) | `None` |
-| `--af-field KEY` | `INFO` key used for allele frequency (e.g. `gnomAD_AF`, `AF_popmax`) | `AF` |
-| `--pass-only` | Retain only records with `FILTER == PASS` | `False` |
-| `--exclude-hom-ref` | Drop records where all sample genotypes (`GT`) are `0/0` or `./.` | `False` |
-| `--keep-missing-qual` | Keep variants with missing `QUAL` (`.`) when `--min-qual` is set | `False` |
-| `--drop-missing-af` | Drop variants without `--af-field` in `INFO` (kept by default to preserve novel/ultra-rare candidates) | `False` |
-| `--chroms CHROM [...]` | Restrict output to specific chromosomes (`O(1)` lookup via `frozenset`) | `None` |
-| `--csv PATH` | Output path for streaming CSV export | `None` |
-| `--html PATH` | Output path for self-contained HTML report | `None` |
-| `--top-n INT` | Number of top-scoring variants shown in HTML table (`0` disables table) | `20` |
-| `--version` | Show CLI version and exit | — |
+~~~bash
+vcf-filter tests/fixtures/effects.vcf --exclude-hom-ref --strict --csv effects.csv
+~~~
 
-## Scoring Model
+At 1:889455 the sample carries ALT 2 (T). Its effect is MODERATE. The HIGH annotation on ALT 1 is excluded. The second record illustrates VEP's CSQ format. The annotation examples are shortened adaptations of the [SnpEff](https://pcingola.github.io/SnpEff/snpeff/inputoutput/) and [Ensembl VEP](https://www.ensembl.org/info/docs/tools/vep/vep_formats.html) documentation. Frequencies and genotypes are synthetic. Neither fixture represents a patient.
 
-Technical QC metrics (`QUAL`, `FILTER`, `GT`) are enforced during filtering, while prioritization uses a reproducible **`[0, 100]`** biological triage score with an itemized breakdown:
+## CLI
 
-| Criterion | Rule | Points |
-| :--- | :--- | :---: |
-| **Clinical Significance (`CLNSIG`)** | `pathogenic` / `pathogenic/likely_pathogenic` / `likely_pathogenic` / `uncertain_significance` or `conflicting_*` / `likely_benign` / `benign/likely_benign` / `benign` | `+45` / `+40` / `+35` / `+10` / `-10` / `-15` / `-20` |
-| **Predicted Impact (`IMPACT` / SnpEff `ANN`)** | `HIGH` / `MODERATE` / `LOW` / `MODIFIER` | `+25` / `+15` / `+5` / `0` |
-| **Allele Frequency (`min_af`)** | `< 0.001` / `< 0.01` / `< 0.05` / missing | `+20` / `+12` / `+5` / `+5` |
-| **Actionable Gene Panel** | Gene in curated **ACMG SF v3.2** subset (`BRCA1`, `BRCA2`, `TP53`, `PCSK9`, `LDLR`, `MLH1`, `MSH2`, etc.) | `+10` |
+Pass an input path before options, especially `--chroms`. Without output paths the CLI prints counts and, when enabled, the best candidate.
 
-**Priority Tiers:** `CRITICAL` (`>= 80`), `HIGH` (`60–79.9`), `MEDIUM` (`35–59.9`), `LOW` (`< 35`).
+| Option | Default | Meaning |
+|---|---|---|
+| `--chroms CHROM ...` | all | Exact, case-sensitive set membership |
+| `--pass-only` | off | Require FILTER exactly PASS |
+| `--min-qual FLOAT` | unset | Inclusive finite, non-negative QUAL threshold |
+| `--keep-missing-qual` | off | Keep missing QUAL when the threshold is set |
+| `--exclude-hom-ref` | off | Require at least one called copy of this ALT across the samples if GT is available |
+| `--af-field KEY` | AF | Use this INFO key for filtering and scoring, e.g. gnomAD_AF |
+| `--max-af FLOAT` | unset | Inclusive per-ALT upper bound between 0 and 1 |
+| `--drop-missing-af` | off | Drop missing frequencies even without a threshold |
+| `--strict` | off | Validate supported INFO and FORMAT fields, GT and AF on all rows, require final BGZF EOF |
+| `--gene-panel PATH` | 18-gene subset | Replace the panel with one symbol per line. Blank lines and # comments are ignored |
+| `--csv PATH` | unset | Write every passing ALT in input order |
+| `--safe-csv` | off | Prefix possible formulas with an apostrophe, changing exported text |
+| `--html PATH` | unset | Write run settings, counts and a ranked table |
+| `--top-n K` | 20 | Limit HTML results. Zero disables ranking output and the CLI's top hit |
+| `--version` | | Print the version and exit |
 
-## Performance Benchmark
+Exit status is 0 on success, 1 for I/O failures and 2 for invalid options, invalid data, encoding errors or corrupt gzip streams. Warnings go to stderr. Inspect them before using the output, particularly if the selected frequency key was never observed or GT was unavailable.
 
-Measured on synthetic 100,000-variant VCF files (WSL2 Ubuntu, Python `tracemalloc`, full streaming pipeline with `--min-qual 30 --max-af 0.01 --pass-only`, CSV export, and Top-20 HTML generation):
+## Data contracts
 
-| Scenario | Input Size | Passed / Scanned | Runtime | Throughput | Peak Traced RAM |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Compact INFO** (5 fields) | 9.09 MB | 10,000 / 100,000 | **1.51 s** | ~66,345 var/s | **0.44 MB** |
-| **Heavy INFO** (30 fields) | 59.82 MB | 10,000 / 100,000 | **2.97 s** | ~33,697 var/s | **0.52 MB** |
+- The parser opens one regular UTF-8 file. Gzip is detected by magic bytes. The BGZF BC extra field triggers a check for the final 28-byte marker. A missing marker warns by default. All data access is sequential after the header check. No index is required.
+- Structural checks include the initial version line, mandatory columns, unique sample names, record width, POS including 0, basic allele syntax and non-negative finite QUAL. INFO/FORMAT declarations accept quoted descriptions containing commas.
+- By default CHROM, FILTER and QUAL run before optional GT and lazy INFO. Bad values in skipped fields can remain unread. Strict mode checks all rows, duplicate INFO keys, GT indices, declared scalar types and fixed/A/R cardinalities. This is a defined subset of [VCF 4.2](https://samtools.github.io/hts-specs/VCFv4.2.pdf) and [4.3](https://samtools.github.io/hts-specs/VCFv4.3.pdf). It does not validate reference sequence, sorting, Number=G permutations, every reserved field or breakend mate consistency. It rejects non-finite numeric values in the supported profile.
+- `GT` must come first if present. Both separators and arbitrary ploidy are supported. With carrier filtering, `./1` supports ALT 1, while `0/.`, `./.` and `0/0` provide no ALT evidence. Absent GT preserves candidates with a warning. GT status in CSV is `unchecked` if the filter was disabled. No sample-level depth or genotype quality threshold is applied.
+- Missing ALT and gVCF placeholders `<NON_REF>` and `<*>` are skipped. A spanning deletion `*` is retained as SPANNING_DEL. Point substitutions, length changes, equal-length substitutions, symbolic ALT and breakends use representation-based labels. No left alignment, VCF rewriting or reference-block expansion is performed.
+- AF must supply one numeric value per ALT, with positional dots preserved. A single dot or absent key denotes missing frequencies. A custom scalar frequency is accepted only for one ALT. AF may represent a cohort rather than a population. Select the intended source explicitly.
+- The CSV column `min_af` retains its legacy name and now contains the selected ALT's frequency, serialized with round-trip precision. The one-based `alt_index` uses the original ALT order. Filter counts record each rejected record's first failure. An input record passes if any ALT passes. Alleles evaluated for AF exclude those already rejected by genotype.
+- Declared Number=A and R annotations are indexed by ALT. Unassigned site-level GENE, IMPACT, GENEINFO, CLNSIG and CLNREVSTAT are withheld on multiallelic records. INFO delimiters are split before one-pass decoding of VCF 4.3 reserved escapes in supported display fields. Raw INFO remains encoded.
+- An explicit GENE/IMPACT pair wins. Otherwise a single gene, including an unambiguous GENEINFO symbol, constrains transcript selection. ANN matches literal ALT. CSQ reads the header's Format list. When both Allele and ALLELE_NUM are present they must agree with the literal or trimmed ALT. Without a number the allele must match uniquely. If a split record retains multiple original CSQ indices, only a unique literal match without competing trimmed matches is used. Index-only schemas cannot detect stale single indices. For best results split before annotation. Use VEP's `--allele_number` with minimized alleles. The highest recognized impact wins, then a named gene, then input order with ANN before CSQ. No canonical-transcript or disease-specific selection is attempted. Review unresolved rows and source fields.
+- Reports use temporary files beside their destinations. Inputs, gene panels, hard links and output aliases are protected, and symlink destinations are rejected. Each rename is atomic on a supporting filesystem. When replacing an existing CSV alongside HTML, the directory must support a temporary hard link. A failed second rename triggers CSV recovery. A process crash or concurrent writer can still leave a mismatched pair. Keep reports in a trusted directory. Spreadsheet import rules vary, so treat untrusted data as text even with `--safe-csv`.
 
-## Running Tests
+## Triage model 2.0
 
-```bash
-pytest -v
-```
+Add the following contributions and clamp to 0–100. QUAL, FILTER and GT affect eligibility only. For score ties the earlier input record wins, followed by original ALT order.
 
-## Design Notes & Limitations
+| Evidence | Points |
+|---|---|
+| Pathogenic / pathogenic plus likely pathogenic / likely pathogenic | +45 / +40 / +35 |
+| Uncertain significance / conflict | +10 |
+| Likely benign / benign plus likely benign / benign | −10 / −15 / −20 |
+| HIGH / MODERATE / LOW / MODIFIER | +25 / +15 / +5 / 0 |
+| AF below 0.001 / 0.01 / 0.05, first match | +20 / +12 / +5 |
+| Missing AF or AF at least 0.05 | 0 |
+| Panel membership unless the resolved clinical contribution is negative | +10 |
 
-- `tests/fixtures/sample.vcf` is a **synthetic test fixture** crafted to cover VCF edge cases (missing values, flags, indels, multiallelic records), not a clinical ClinVar export.
-- Multiallelic records are evaluated at the record level using `min(AF)`. Production clinical pipelines typically decompose multiallelic sites into biallelic records first (e.g., via `bcftools norm -m -any`).
-- The 0–100 score is a deterministic **triage heuristic** for ranking candidate variants, not a clinical ACMG/AMP classification.
+Clinical terms are normalized and split on slash, pipe and comma. Explicit conflicts and a mix of benign and pathogenic terms resolve to +10. Otherwise recognized pathogenic or benign combinations take precedence over uncertainty. Unknown tags add no points. CLNREVSTAT is displayed only. The default panel is a subset of [ACMG SF v3.2, Table 1](https://pmc.ncbi.nlm.nih.gov/articles/PMC10524344/). Gene membership alone says nothing about reportability. CRITICAL (≥80), HIGH (≥60), MEDIUM (≥35) and LOW (<35) label review priority only.
 
-## License
+## Performance
 
-MIT License — see [LICENSE](LICENSE) for details.
+Run `python benchmarks/run.py --wide` on Linux with about 1.1 GB of free temporary space. Use `--trace` separately for Python allocation peaks, or `--wide --no-gt` to omit GT filtering. Each case runs in a fresh child process. Timing includes the CLI pipeline, CSV and HTML, excluding generation and interpreter startup.
+
+Example single run on Linux, CPython 3.12.16, AMD EPYC 9V74. All inputs are synthetic and uncompressed. These results are illustrative and hardware-dependent.
+
+| Records | Samples | INFO fields | K | Passed | Seconds | Peak RSS, MiB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100,000 | 0 | 5 | 20 | 10,000 | 0.926 | 13.50 |
+| 100,000 | 0 | 30 | 20 | 10,000 | 1.696 | 13.50 |
+| 1,000,000 | 0 | 5 | 20 | 100,000 | 12.268 | 13.50 |
+| 25,000 | 10,000 | 5 | 0 | 25,000 | 14.949 | 14.75 |
+| 25,000 | 10,000 | 5 | 20 | 25,000 | 15.123 | 14.75 |
+| 25,000 | 10,000 | 5 | 200 | 25,000 | 16.289 | 14.75 |
+
+In narrow cases 90% fail QUAL. Wide cases use 1,002,098,238 bytes, GT-only samples, a long run of reference calls and one carrier at the end. All passing scores tie. The benchmark exercises sample scanning and heap retention, with few heap updates. Mixed FORMAT and large transcript sets may cost substantially more.
+
+The pipeline holds the header, working record, counters and at most K display projections. Neither raw samples nor INFO dictionaries are retained in the heap. Memory depends on header size, record width, configuration and rendered HTML. With those sizes bounded it is independent of record count. For M passing alleles and K positive, heap selection costs O(M log(K + 1)) in the worst case, followed by sorting at most K results. CSV-only CLI runs retain at most one top hit. Transcript matching can revisit annotations for each ALT.
+
+## Development
+
+~~~bash
+python -m pip install -c constraints-dev.txt -e ".[dev,oracle]"
+ruff check .
+ruff format --check .
+mypy --strict src tests benchmarks
+coverage run -m pytest -q
+coverage report -m
+python -m build
+~~~
+
+Use Python 3.12 on Linux to reproduce the quality job. The optional oracle extra brings in pysam's bcftools for three tests of ALT, frequency, carrier selection and CSQ scoring across split records. These tests skip without it. The runtime package uses only the standard library. CI targets Python 3.10–3.14, checks coverage and compares the demo generated from a clean wheel installation.
+
+[MIT license](LICENSE)

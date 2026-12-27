@@ -1,0 +1,4 @@
+include CHANGELOG.md constraints-dev.txt
+recursive-include tests *.py *.vcf
+include benchmarks/run.py
+include examples/demo_report.html

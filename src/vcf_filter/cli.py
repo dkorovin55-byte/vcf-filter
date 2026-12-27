@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import sys
+import zlib
 from collections.abc import Sequence
 from pathlib import Path
 
 from vcf_filter import __version__
-from vcf_filter.annotation import annotate_variants
+from vcf_filter.annotation import DEFAULT_ACTIONABLE_GENES, annotate_variants
 from vcf_filter.filters import FilterConfig, FilterStats, filter_variants
-from vcf_filter.parser import VCFParseError, iter_variants
+from vcf_filter.parser import VCFParseError, open_vcf_stream
 from vcf_filter.reporting import write_reports
-from vcf_filter.scoring import score_variants
+from vcf_filter.scoring import SCORING_VERSION, score_variants
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-af",
         type=float,
         default=None,
-        help="Maximum allele frequency (0.0 to 1.0) allowed (uses min AF for multiallelic sites).",
+        help="Maximum frequency for each individual ALT (0.0 to 1.0).",
     )
     parser.add_argument(
         "--af-field",
@@ -49,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--exclude-hom-ref",
         action="store_true",
-        help="Exclude records where all sample genotypes are 0/0 or missing (./.).",
+        help="Require a called copy of each ALT when GT is available.",
     )
     parser.add_argument(
         "--keep-missing-qual",
@@ -59,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--drop-missing-af",
         action="store_true",
-        help="Drop variants without AF in INFO when --max-af is set (kept by default).",
+        help="Drop ALTs with missing frequency, even without --max-af.",
     )
     parser.add_argument(
         "--chroms",
@@ -90,85 +92,134 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"%(prog)s {__version__}",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Validate INFO, AF and genotypes before filtering. Require BGZF EOF.",
+    )
+    parser.add_argument(
+        "--safe-csv",
+        action="store_true",
+        help="Prefix possible spreadsheet formulas with an apostrophe.",
+    )
+    parser.add_argument(
+        "--gene-panel", type=Path, help="Replace the default gene set with one symbol per line."
+    )
     return parser
 
 
-def _validate_args(args: argparse.Namespace) -> None:
-    if args.min_qual is not None and args.min_qual < 0:
-        raise ValueError("--min-qual must be >= 0.")
-    if args.max_af is not None and not (0.0 <= args.max_af <= 1.0):
-        raise ValueError("--max-af must be between 0.0 and 1.0.")
-    if not args.af_field.strip():
-        raise ValueError("--af-field cannot be empty.")
+def _config(args: argparse.Namespace) -> FilterConfig:
     if args.top_n < 0:
         raise ValueError("--top-n must be >= 0.")
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
-    try:
-        _validate_args(args)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
-
-    if not args.input.is_file():
-        print(f"Error: input file not found: {args.input}", file=sys.stderr)
-        return 1
-
-    af_field = args.af_field.strip()
-    config = FilterConfig(
+    return FilterConfig(
         min_qual=args.min_qual,
         max_af=args.max_af,
-        af_field=af_field,
+        af_field=args.af_field.strip(),
         pass_only=args.pass_only,
         keep_missing_qual=args.keep_missing_qual,
         keep_missing_af=not args.drop_missing_af,
         exclude_hom_ref=args.exclude_hom_ref,
         chroms=frozenset(args.chroms) if args.chroms else None,
     )
-    stats = FilterStats()
 
+
+def _panel(path: Path | None) -> frozenset[str]:
+    if path is None:
+        return DEFAULT_ACTIONABLE_GENES
+    with path.open(encoding="utf-8") as f:
+        genes = frozenset(word.upper() for row in f if (word := row.partition("#")[0].strip()))
+    if not genes or any(len(gene.split()) != 1 or "," in gene for gene in genes):
+        raise ValueError("Expected one gene symbol per line and a nonempty panel")
+    return genes
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    stats = FilterStats()
     try:
-        pipeline = score_variants(
-            annotate_variants(
-                filter_variants(iter_variants(args.input), config, stats=stats),
-                af_field=af_field,
+        config = _config(args)
+        if not args.input.is_file():
+            print(f"Error: input file not found: {args.input}", file=sys.stderr)
+            return 1
+        panel = _panel(args.gene_panel)
+        with open_vcf_stream(args.input, strict=args.strict, af_field=config.af_field) as (
+            header,
+            records,
+        ):
+            settings = {
+                "Tool": __version__,
+                "Score model": SCORING_VERSION,
+                "Format": header.fileformat,
+                "Reference": header.reference or "unspecified",
+                "AF source": config.af_field,
+                "Min QUAL": config.min_qual,
+                "Max AF": config.max_af,
+                "Keep missing QUAL": config.keep_missing_qual,
+                "Keep missing AF": config.keep_missing_af,
+                "PASS only": config.pass_only,
+                "Require called ALT if GT": config.exclude_hom_ref,
+                "Strict": args.strict,
+                "Chromosomes": ", ".join(sorted(config.chroms or ())) or "all",
+                "Panel": args.gene_panel.name if args.gene_panel else "ACMG SF v3.2 subset",
+                "Gene symbols": ", ".join(sorted(panel)),
+                "Annotations": "INFO / ANN / CSQ / GENEINFO",
+            }
+            filtered = filter_variants(records, config, stats)
+            pipeline = score_variants(annotate_variants(filtered, panel))
+            summary = write_reports(
+                pipeline,
+                args.csv,
+                args.html,
+                stats,
+                args.top_n if args.html else min(args.top_n, 1),
+                args.input.name,
+                configuration=settings,
+                safe_csv=args.safe_csv,
+                protected_paths=[p for p in (args.input, args.gene_panel) if p is not None],
             )
-        )
-        summary = write_reports(
-            pipeline,
-            csv_path=args.csv,
-            html_path=args.html,
-            filter_stats=stats,
-            top_n=args.top_n,
-            input_name=args.input.name,
-        )
     except VCFParseError as exc:
         print(f"VCF format error: {exc}", file=sys.stderr)
         return 2
-    except UnicodeDecodeError as exc:
-        print(f"Encoding error: input file is not valid UTF-8 ({exc})", file=sys.stderr)
+    except UnicodeError as exc:
+        print(f"Encoding error: {exc}", file=sys.stderr)
+        return 2
+    except (EOFError, zlib.error, gzip.BadGzipFile) as exc:
+        print(f"Compressed input error in {args.input}: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:
         print(f"I/O error: {exc}", file=sys.stderr)
         return 1
-
+    if stats.alleles_evaluated and not stats.af_field_seen:
+        print(
+            f"Warning: INFO/{config.af_field} absent in all records evaluated for AF.",
+            file=sys.stderr,
+        )
+    if stats.gt_unavailable:
+        print(
+            f"Warning: GT unavailable in {stats.gt_unavailable} records; GT filter skipped for them.",
+            file=sys.stderr,
+        )
+    if stats.unresolved_annotations:
+        print(
+            f"Warning: {stats.unresolved_annotations} passing ALTs with unresolved annotations.",
+            file=sys.stderr,
+        )
     print(
-        f"Processed {args.input.name}: {stats.total} scanned, "
-        f"{stats.passed} passed, {stats.filtered_out} filtered."
+        f"Processed {args.input.name}: {stats.total} scanned, {stats.passed} passed, {stats.filtered_out} filtered."
+    )
+    print(
+        f"Alleles: {stats.alleles_evaluated} evaluated for AF, {stats.missing_af} missing AF, {stats.alleles_passed} passed."
     )
     if summary.top_variants:
         top = summary.top_variants[0]
-        gene = top.annotated.gene or f"{top.annotated.variant.chrom}:{top.annotated.variant.pos}"
-        print(f"Top variant: {gene} (score={top.score:.1f}, tier={top.tier})")
+        print(f"Top variant: {top.gene or top.locus} (score={top.score:.1f}, tier={top.tier})")
     if args.csv:
         print(f"CSV report saved to:  {args.csv}")
     if args.html:
         print(f"HTML report saved to: {args.html}")
-
     return 0
 
 

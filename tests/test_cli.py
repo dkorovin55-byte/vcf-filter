@@ -1,12 +1,14 @@
 import gzip
 from pathlib import Path
 
+import pytest
+
 from vcf_filter.cli import main
 
 SAMPLE_VCF = Path(__file__).parent / "fixtures" / "sample.vcf"
 
 
-def test_cli_full_pipeline(tmp_path: Path, capsys):
+def test_cli_full_pipeline(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     csv_out = tmp_path / "out.csv"
     html_out = tmp_path / "out.html"
 
@@ -36,7 +38,9 @@ def test_cli_full_pipeline(tmp_path: Path, capsys):
     assert "Top variant: BRCA1" in captured.out
 
 
-def test_cli_gzip_custom_af_field_and_exclude_hom_ref(tmp_path: Path, capsys):
+def test_cli_gzip_custom_af_field_and_exclude_hom_ref(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     vcf_gz = tmp_path / "cohort.vcf.gz"
     csv_out = tmp_path / "cohort.csv"
     content = (
@@ -68,28 +72,30 @@ def test_cli_gzip_custom_af_field_and_exclude_hom_ref(tmp_path: Path, capsys):
     assert "0.0002" in csv_out.read_text(encoding="utf-8")
 
 
-def test_cli_missing_file(capsys):
+def test_cli_missing_file(capsys: pytest.CaptureFixture[str]) -> None:
     exit_code = main(["nonexistent_file.vcf"])
     assert exit_code == 1
     assert "input file not found" in capsys.readouterr().err
 
 
-def test_cli_invalid_max_af(capsys):
+def test_cli_invalid_max_af(capsys: pytest.CaptureFixture[str]) -> None:
     exit_code = main([str(SAMPLE_VCF), "--max-af", "1.5"])
     assert exit_code == 2
     assert "--max-af must be between 0.0 and 1.0" in capsys.readouterr().err
 
 
-def test_cli_malformed_vcf(tmp_path: Path, capsys):
+def test_cli_malformed_vcf(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     bad_vcf = tmp_path / "bad.vcf"
-    bad_vcf.write_text("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\tbad_pos\t.\tA\tG\t50\tPASS\t.\n")
+    bad_vcf.write_text(
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\tbad_pos\t.\tA\tG\t50\tPASS\t.\n"
+    )
 
     exit_code = main([str(bad_vcf)])
     assert exit_code == 2
     assert "VCF format error" in capsys.readouterr().err
 
 
-def test_cli_binary_non_utf8_file(tmp_path: Path, capsys):
+def test_cli_binary_non_utf8_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     binary_file = tmp_path / "corrupt.vcf"
     binary_file.write_bytes(b"\x80\x81\x82\xff\xfe\xfd")
 

@@ -9,7 +9,7 @@ from vcf_filter.scoring import assign_tier, resolve_clnsig_weight, score_variant
 SAMPLE_VCF = Path(__file__).parent / "fixtures" / "sample.vcf"
 
 
-def test_classify_variant_type_including_vcf43_symbolic_alleles():
+def test_classify_variant_type_including_vcf43_symbolic_alleles() -> None:
     assert classify_variant_type("G", ("A",)) == "SNV"
     assert classify_variant_type("ATCT", ("A",)) == "INDEL"
     assert classify_variant_type("G", ("GA",)) == "INDEL"
@@ -21,7 +21,7 @@ def test_classify_variant_type_including_vcf43_symbolic_alleles():
     assert classify_variant_type("G", ()) == "UNKNOWN"
 
 
-def test_snpeff_ann_fallback_and_highest_impact_selection():
+def test_snpeff_ann_fallback_and_highest_impact_selection() -> None:
     line = (
         "chr17\t43094464\t.\tG\tA\t99\tPASS\t"
         "gnomAD_AF=0.0001;CLNSIG=Pathogenic/Likely_pathogenic;"
@@ -41,17 +41,15 @@ def test_snpeff_ann_fallback_and_highest_impact_selection():
     assert scored.tier == "CRITICAL"
 
 
-def test_scoring_is_streaming_generator():
+def test_scoring_is_streaming_generator() -> None:
     stream = score_variants(annotate_variants(iter_variants(SAMPLE_VCF)))
     assert isinstance(stream, GeneratorType)
-    assert len(list(stream)) == 9
+    assert len(list(stream)) == 10
 
 
-def test_scoring_and_ranking_on_filtered_sample():
+def test_scoring_and_ranking_on_filtered_sample() -> None:
     config = FilterConfig(min_qual=30.0, max_af=0.01, pass_only=True)
-    pipeline = score_variants(
-        annotate_variants(filter_variants(iter_variants(SAMPLE_VCF), config))
-    )
+    pipeline = score_variants(annotate_variants(filter_variants(iter_variants(SAMPLE_VCF), config)))
     ranked = sorted(pipeline, key=lambda item: item.score, reverse=True)
 
     genes = [item.annotated.gene for item in ranked]
@@ -64,11 +62,11 @@ def test_scoring_and_ranking_on_filtered_sample():
     assert tp53.tier == "CRITICAL"
     assert pcsk9.score == 47.0
     assert pcsk9.tier == "MEDIUM"
-    assert apoe.score == 10.0
+    assert apoe.score == 5.0
     assert apoe.tier == "LOW"
 
 
-def test_benign_variant_clamped_to_zero():
+def test_benign_variant_clamped_to_zero() -> None:
     all_scored = list(score_variants(annotate_variants(iter_variants(SAMPLE_VCF))))
     brca2 = next(item for item in all_scored if item.annotated.gene == "BRCA2")
 
@@ -77,7 +75,7 @@ def test_benign_variant_clamped_to_zero():
     assert any("benign" in r for r in brca2.reasons)
 
 
-def test_compound_clinvar_clnsig_resolution():
+def test_compound_clinvar_clnsig_resolution() -> None:
     assert resolve_clnsig_weight("pathogenic/likely_pathogenic") == 40.0
     assert resolve_clnsig_weight("benign/likely_benign") == -15.0
     assert resolve_clnsig_weight("conflicting_classifications_of_pathogenicity") == 10.0
@@ -86,7 +84,7 @@ def test_compound_clinvar_clnsig_resolution():
     assert resolve_clnsig_weight("not_provided") is None
 
 
-def test_assign_tier_boundaries():
+def test_assign_tier_boundaries() -> None:
     assert assign_tier(80.0) == "CRITICAL"
     assert assign_tier(60.0) == "HIGH"
     assert assign_tier(35.0) == "MEDIUM"

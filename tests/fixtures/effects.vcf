@@ -1,0 +1,11 @@
+##fileformat=VCFv4.3
+##reference=example
+##contig=<ID=1>
+##contig=<ID=21>
+##INFO=<ID=AF,Number=A,Type=Float,Description="Allele frequency">
+##INFO=<ID=ANN,Number=.,Type=String,Description="SnpEff annotations, shortened example">
+##INFO=<ID=CSQ,Number=.,Type=String,Description="Ensembl VEP, selected fields. Format: Allele|Consequence|IMPACT|SYMBOL|Gene|Feature_type|Feature">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	S1
+1	889455	.	G	A,T	60	PASS	AF=0.12,0.001;ANN=A|stop_gained|HIGH|NOC2L|ENSG00000188976|transcript|ENST00000327044,T|missense_variant|MODERATE|NOC2L|ENSG00000188976|transcript|ENST00000327044	GT	0/2
+21	26978790	rs75377686	T	C	.	.	AF=0.02;CSQ=C|missense_variant|MODERATE|MRPL39|ENSG00000154719|Transcript|ENST00000419219	GT	0/1

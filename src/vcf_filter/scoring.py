@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 from vcf_filter.annotation import AnnotatedVariant
 
+SCORING_VERSION = "2.0"
+
 CLNSIG_WEIGHTS: dict[str, float] = {
     "pathogenic": 45.0,
     "pathogenic/likely_pathogenic": 40.0,
@@ -53,25 +55,20 @@ def resolve_clnsig_weight(clnsig: str | None) -> float | None:
     """Resolve exact and compound ClinVar CLNSIG terms to a deterministic weight."""
     if not clnsig:
         return None
-    if clnsig in CLNSIG_WEIGHTS:
-        return CLNSIG_WEIGHTS[clnsig]
-    if "conflicting" in clnsig:
+    terms = {x.strip().lower().replace(" ", "_") for x in _CLNSIG_SPLIT_RE.split(clnsig)}
+    if any(x.startswith("conflicting_") for x in terms):
         return 10.0
-
-    tokens = [t.strip() for t in _CLNSIG_SPLIT_RE.split(clnsig) if t.strip()]
-    weights = [CLNSIG_WEIGHTS[t] for t in tokens if t in CLNSIG_WEIGHTS]
-    if not weights:
-        return None
-
-    has_pathogenic = any(w >= 35.0 for w in weights)
-    has_benign = any(w <= -10.0 for w in weights)
-    if has_pathogenic and has_benign:
+    pathogenic = terms & {"pathogenic", "likely_pathogenic"}
+    benign = terms & {"benign", "likely_benign"}
+    if pathogenic and benign:
         return 10.0
-    if has_pathogenic:
-        return max(weights)
-    if has_benign:
-        return min(weights)
-    return max(weights)
+    if len(pathogenic) == 2:
+        return CLNSIG_WEIGHTS["pathogenic/likely_pathogenic"]
+    if len(benign) == 2:
+        return CLNSIG_WEIGHTS["benign/likely_benign"]
+    if pathogenic or benign:
+        return CLNSIG_WEIGHTS[next(iter(pathogenic or benign))]
+    return 10.0 if "uncertain_significance" in terms else None
 
 
 def score_variant(annotated: AnnotatedVariant) -> ScoredVariant:
@@ -92,21 +89,20 @@ def score_variant(annotated: AnnotatedVariant) -> ScoredVariant:
 
     af = annotated.min_af
     if af is None:
-        score += 5.0
-        reasons.append(f"{annotated.af_field}=missing (+5)")
+        reasons.append(f"{annotated.af_field}=missing (+0)")
     elif af < 0.001:
         score += 20.0
-        reasons.append(f"{annotated.af_field}<0.001 ({af:g}, +20)")
+        reasons.append(f"{annotated.af_field}<0.001 ({af!r}, +20)")
     elif af < 0.01:
         score += 12.0
-        reasons.append(f"{annotated.af_field}<0.01 ({af:g}, +12)")
+        reasons.append(f"{annotated.af_field}<0.01 ({af!r}, +12)")
     elif af < 0.05:
         score += 5.0
-        reasons.append(f"{annotated.af_field}<0.05 ({af:g}, +5)")
+        reasons.append(f"{annotated.af_field}<0.05 ({af!r}, +5)")
 
-    if annotated.is_actionable_gene:
+    if annotated.is_actionable_gene and (clnsig_pts is None or clnsig_pts >= 0):
         score += 10.0
-        reasons.append(f"actionable_gene={annotated.gene} (+10)")
+        reasons.append(f"panel_gene={annotated.gene} (+10)")
 
     clamped = max(0.0, min(100.0, round(score, 2)))
     return ScoredVariant(

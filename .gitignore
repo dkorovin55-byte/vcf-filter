@@ -23,3 +23,5 @@ htmlcov/
 *.csv
 *.html
 !examples/*.html
+.mypy_cache/
+.ruff_cache/

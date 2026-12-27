@@ -3,13 +3,18 @@ from __future__ import annotations
 import csv
 import heapq
 import html
+import os
+import tempfile
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
+from typing import IO
 
-from vcf_filter.filters import FilterStats
-from vcf_filter.scoring import ScoredVariant
+from .filters import FilterStats
+from .scoring import SCORING_VERSION, ScoredVariant
 
 CSV_COLUMNS = (
     "chrom",
@@ -17,59 +22,143 @@ CSV_COLUMNS = (
     "id",
     "ref",
     "alt",
+    "alt_index",
     "variant_type",
     "gene",
     "qual",
     "min_af",
+    "af_field",
     "filter",
     "impact",
     "clnsig",
+    "clnrevstat",
     "depth",
     "in_dbsnp",
     "actionable_gene",
+    "source",
+    "transcript",
+    "consequence",
+    "gt_status",
+    "unresolved",
     "score",
     "tier",
     "reasons",
+    "model",
 )
+
+
+def _safe(value: str) -> str:
+    if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
+def _variant_to_csv_row(item: ScoredVariant, safe: bool = False) -> tuple[str, ...]:
+    a = item.annotated
+    v = a.variant
+    al = a.allele
+    row = (
+        v.chrom,
+        str(v.pos),
+        v.variant_id or ".",
+        v.ref,
+        al.alt,
+        str(al.alt_index),
+        a.variant_type,
+        a.gene or ".",
+        "" if v.qual is None else repr(v.qual),
+        "" if al.af is None else repr(al.af),
+        al.af_field,
+        ";".join(v.filter_status) or ".",
+        a.impact or ".",
+        a.clnsig or ".",
+        a.review_status or ".",
+        "" if a.depth is None else str(a.depth),
+        str(a.in_dbsnp).lower(),
+        str(a.is_actionable_gene).lower(),
+        a.effect.source,
+        a.effect.transcript or ".",
+        a.effect.consequence or ".",
+        al.genotype_status.value if al.genotype_status else "unchecked",
+        str(a.unresolved).lower(),
+        f"{item.score:.2f}",
+        item.tier,
+        "; ".join(item.reasons),
+        SCORING_VERSION,
+    )
+    return tuple(map(_safe, row)) if safe else row
+
+
+@dataclass(frozen=True, slots=True)
+class TopVariantRecord:
+    """Flat display projection. Never retain the parent Variant or its caches."""
+
+    score: float
+    tier: str
+    gene: str | None
+    locus: str
+    change: str
+    kind: str
+    impact: str
+    clinical: str
+    af: str
+    qual: str
+    reasons: str
+    source: str
+
+    @classmethod
+    def project(cls, item: ScoredVariant) -> TopVariantRecord:
+        a = item.annotated
+        v = a.variant
+        return cls(
+            item.score,
+            item.tier,
+            a.gene,
+            f"{v.chrom}:{v.pos}",
+            f"{v.ref}→{a.allele.alt} (#{a.allele.alt_index})",
+            a.variant_type,
+            a.impact or "—",
+            " · ".join(x for x in (a.clnsig, a.review_status) if x) or "—",
+            repr(a.allele.af) if a.allele.af is not None else "—",
+            repr(v.qual) if v.qual is not None else "—",
+            "; ".join(item.reasons) or "—",
+            " · ".join(
+                x
+                for x in (
+                    a.effect.source,
+                    a.effect.transcript,
+                    a.effect.consequence,
+                    "unresolved" if a.unresolved else "",
+                )
+                if x
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class ReportSummary:
-    """Aggregated streaming statistics and Top-N variants collected in a single pass."""
-
     scored_count: int
-    tier_counts: dict[str, int] = field(default_factory=dict)
-    type_counts: dict[str, int] = field(default_factory=dict)
-    top_variants: tuple[ScoredVariant, ...] = ()
+    tier_counts: Mapping[str, int] = field(default_factory=dict)
+    type_counts: Mapping[str, int] = field(default_factory=dict)
+    top_variants: tuple[TopVariantRecord, ...] = ()
 
-
-def _variant_to_csv_row(item: ScoredVariant) -> tuple[str, ...]:
-    ann = item.annotated
-    var = ann.variant
-    return (
-        var.chrom,
-        str(var.pos),
-        var.variant_id or ".",
-        var.ref,
-        ",".join(var.alt) if var.alt else ".",
-        ann.variant_type,
-        ann.gene or ".",
-        "" if var.qual is None else f"{var.qual:g}",
-        "" if ann.min_af is None else f"{ann.min_af:g}",
-        ";".join(var.filter_status) if var.filter_status else ".",
-        ann.impact or ".",
-        ann.clnsig or ".",
-        "" if ann.depth is None else str(ann.depth),
-        "true" if ann.in_dbsnp else "false",
-        "true" if ann.is_actionable_gene else "false",
-        f"{item.score:.2f}",
-        item.tier,
-        "; ".join(item.reasons),
-    )
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tier_counts", MappingProxyType(dict(self.tier_counts)))
+        object.__setattr__(self, "type_counts", MappingProxyType(dict(self.type_counts)))
 
 
 def _esc(value: object) -> str:
     return html.escape(str(value), quote=True)
+
+
+def _panel(title: str, values: Mapping[str, object]) -> str:
+    cells = "".join(
+        f'<div class="mini-stat"><span>{_esc(k)}</span><strong>{_esc(v)}</strong></div>'
+        for k, v in values.items()
+    )
+    return (
+        f'<section class="panel"><h2>{_esc(title)}</h2><div class="grid-4">{cells}</div></section>'
+    )
 
 
 def render_html_report(
@@ -77,73 +166,70 @@ def render_html_report(
     filter_stats: FilterStats | None = None,
     input_name: str = "input.vcf",
     top_n: int = 20,
+    configuration: Mapping[str, object] | None = None,
 ) -> str:
-    """Render a self-contained HTML report with summary cards and Top-N table."""
-    total = filter_stats.total if filter_stats is not None else summary.scored_count
-    passed = filter_stats.passed if filter_stats is not None else summary.scored_count
-    filtered_out = filter_stats.filtered_out if filter_stats is not None else 0
+    s = filter_stats
+    total = s.total if s else "—"
+    passed = s.passed if s else "—"
+    filtered_out = s.filtered_out if s else "—"
     critical_high = summary.tier_counts.get("CRITICAL", 0) + summary.tier_counts.get("HIGH", 0)
-
-    filter_rows = ""
-    if filter_stats is not None:
-        filter_rows = f"""
-        <section class="panel">
-          <h2>Filtering Breakdown</h2>
-          <div class="grid-5">
-            <div class="mini-stat"><span>Failed FILTER</span><strong>{filter_stats.failed_pass}</strong></div>
-            <div class="mini-stat"><span>Failed QUAL</span><strong>{filter_stats.failed_qual}</strong></div>
-            <div class="mini-stat"><span>Failed GT</span><strong>{filter_stats.failed_genotype}</strong></div>
-            <div class="mini-stat"><span>Failed AF</span><strong>{filter_stats.failed_af}</strong></div>
-            <div class="mini-stat"><span>Failed CHROM</span><strong>{filter_stats.failed_chrom}</strong></div>
-          </div>
-        </section>
-        """
-
-    tier_order = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+    filter_rows = _panel("Run configuration", configuration) if configuration else ""
+    if s:
+        filter_rows += _panel(
+            "Records · first rejection",
+            {
+                "Failed CHROM": s.failed_chrom,
+                "Failed FILTER": s.failed_pass,
+                "Failed QUAL": s.failed_qual,
+                "No reportable ALT": s.no_alt,
+                "Failed GT": s.failed_genotype,
+                "Failed AF": s.failed_af,
+            },
+        )
+        filter_rows += _panel(
+            "Alleles",
+            {
+                "Evaluated for AF": s.alleles_evaluated,
+                "Passed": s.alleles_passed,
+                "Missing AF": s.missing_af,
+                "Unresolved (passed)": s.unresolved_annotations,
+            },
+        )
+    tiers = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
     tier_badges = "".join(
         f'<div class="mini-stat"><span class="badge tier-{t.lower()}">{t}</span>'
         f"<strong>{summary.tier_counts.get(t, 0)}</strong></div>"
-        for t in tier_order
+        for t in tiers
     )
-
-    rows_html: list[str] = []
-    for rank, item in enumerate(summary.top_variants, start=1):
-        ann = item.annotated
-        var = ann.variant
-        alt_str = ",".join(var.alt) if var.alt else "."
-        af_str = "—" if ann.min_af is None else f"{ann.min_af:g}"
-        qual_str = "—" if var.qual is None else f"{var.qual:g}"
-        reasons_str = "; ".join(item.reasons) if item.reasons else "—"
-
-        rows_html.append(
-            "<tr>"
-            f"<td>{rank}</td>"
-            f'<td><span class="badge tier-{item.tier.lower()}">{_esc(item.tier)}</span></td>'
-            f"<td><strong>{item.score:.1f}</strong></td>"
-            f"<td>{_esc(ann.gene or '—')}</td>"
-            f"<td><code>{_esc(var.chrom)}:{var.pos}</code></td>"
-            f"<td><code>{_esc(var.ref)}→{_esc(alt_str)}</code></td>"
-            f"<td>{_esc(ann.variant_type)}</td>"
-            f"<td>{_esc(ann.impact or '—')}</td>"
-            f"<td>{_esc(ann.clnsig or '—')}</td>"
-            f"<td>{_esc(af_str)}</td>"
-            f"<td>{_esc(qual_str)}</td>"
-            f'<td class="reasons">{_esc(reasons_str)}</td>'
-            "</tr>"
+    rows = []
+    for rank, r in enumerate(summary.top_variants[:top_n], 1):
+        css = r.tier.lower() if r.tier in tiers else "low"
+        cells = (
+            f"{r.score:.1f}",
+            r.gene or "—",
+            r.locus,
+            r.change,
+            r.kind,
+            r.impact,
+            r.source,
+            r.clinical,
+            r.af,
+            r.qual,
+            r.reasons,
         )
-
-    if top_n == 0:
-        subtitle_note = "Top-N table disabled (--top-n 0)"
-        table_heading = "Top Prioritized Variants (Disabled)"
-        table_body = '<tr><td colspan="12" class="empty">Top-N table disabled (--top-n 0).</td></tr>'
-    else:
-        subtitle_note = f"Showing Top-{top_n} prioritized variants"
-        table_heading = f"Top-{top_n} Prioritized Variants"
-        table_body = (
-            "\n".join(rows_html)
-            if rows_html
-            else '<tr><td colspan="12" class="empty">No variants passed the selected filters.</td></tr>'
+        rows.append(
+            f'<tr><td>{rank}</td><td><span class="badge tier-{css}">{_esc(r.tier)}</span></td>'
+            + "".join(f"<td>{_esc(value)}</td>" for value in cells)
+            + "</tr>"
         )
+    subtitle_note = "Deterministic triage heuristic · no clinical classification"
+    table_heading = f"Top-{top_n} Prioritized Alleles" if top_n else "Prioritized Alleles"
+    empty = (
+        "Top-N table disabled (--top-n 0)."
+        if top_n == 0
+        else "No variants passed the selected filters."
+    )
+    table_body = "\n".join(rows) or f'<tr><td colspan="13" class="empty">{empty}</td></tr>'
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -173,7 +259,7 @@ def render_html_report(
     .card span {{ display: block; color: var(--muted); font-size: 0.85rem; }}
     .card strong {{ display: block; font-size: 1.6rem; margin-top: 4px; }}
     .panel h2 {{ margin: 0 0 12px; font-size: 1.05rem; }}
-    .mini-stat {{
+    .mini-stat {{ gap: 10px; overflow-wrap: anywhere; flex-wrap: wrap;
       display: flex; justify-content: space-between; align-items: center;
       padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
     }}
@@ -181,7 +267,7 @@ def render_html_report(
     table {{ width: 100%; border-collapse: collapse; font-size: 0.88rem; }}
     th, td {{ padding: 10px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }}
     th {{ background: #f1f5f9; font-weight: 600; color: #334155; }}
-    td.reasons {{ white-space: normal; min-width: 240px; color: #475569; font-size: 0.82rem; }}
+    td:last-child {{ white-space: normal; min-width: 240px; color: #475569; font-size: 0.82rem; }}
     td.empty {{ text-align: center; color: var(--muted); padding: 24px; }}
     code {{ background: #f1f5f9; padding: 2px 5px; border-radius: 4px; font-size: 0.84rem; }}
     .badge {{
@@ -202,10 +288,10 @@ def render_html_report(
     </header>
 
     <div class="grid-4">
-      <div class="card"><span>Total Variants Scanned</span><strong>{total}</strong></div>
-      <div class="card"><span>Passed Filters</span><strong>{passed}</strong></div>
-      <div class="card"><span>Filtered Out</span><strong>{filtered_out}</strong></div>
-      <div class="card"><span>Critical / High Priority</span><strong>{critical_high}</strong></div>
+      <div class="card"><span>Records scanned</span><strong>{total}</strong></div>
+      <div class="card"><span>Records passing</span><strong>{passed}</strong></div>
+      <div class="card"><span>Records rejected</span><strong>{filtered_out}</strong></div>
+      <div class="card"><span>Critical / high ALTs</span><strong>{critical_high}</strong></div>
     </div>
 
     {filter_rows}
@@ -222,8 +308,8 @@ def render_html_report(
           <thead>
             <tr>
               <th>#</th><th>Tier</th><th>Score</th><th>Gene</th><th>Locus</th>
-              <th>Change</th><th>Type</th><th>Impact</th><th>ClinVar</th>
-              <th>Min AF</th><th>QUAL</th><th>Score Breakdown</th>
+              <th>Change</th><th>Type</th><th>Impact</th><th>Source / transcript</th><th>ClinVar</th>
+              <th>ALT AF</th><th>QUAL</th><th>Score Breakdown</th>
             </tr>
           </thead>
           <tbody>
@@ -238,6 +324,75 @@ def render_html_report(
 """
 
 
+def check_paths(inputs: Iterable[Path], outputs: Iterable[Path]) -> None:
+    seen = list(inputs)
+    for path in outputs:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Unsafe output path: {path}")
+        for other in seen:
+            if path.resolve() == other.resolve() or (
+                path.exists() and other.exists() and path.samefile(other)
+            ):
+                raise ValueError(f"Paths must be distinct: {other} and {path}")
+        seen.append(path)
+
+
+@contextmanager
+def _staged(paths: list[Path]) -> Iterator[dict[Path, IO[str]]]:
+    files: dict[Path, IO[str]] = {}
+    with ExitStack() as cleanup:
+        with ExitStack() as handles:
+            for target in paths:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                f = handles.enter_context(
+                    tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", newline="", dir=target.parent, delete=False
+                    )
+                )
+                cleanup.callback(Path(f.name).unlink, missing_ok=True)
+                files[target] = f
+            yield files
+        # Both files are closed and flushed before the first per-file replacement.
+        _publish(files)
+
+
+def _publish(files: dict[Path, IO[str]]) -> None:
+    """Publish at most two outputs. Restore the first on a failed second rename."""
+    if not files:
+        return
+    first, *rest = files
+    if not rest:
+        os.replace(files[first].name, first)
+        return
+    second = rest[0]
+    # Hard-link the previous CSV in the same directory, without copying a large report.
+    # If this is unsupported, fail before replacing either file.
+    backup: Path | None = None
+    if first.exists():
+        backup = Path(files[first].name + ".previous")
+        os.link(first, backup)
+    try:
+        os.replace(files[first].name, first)
+        try:
+            os.replace(files[second].name, second)
+        except OSError:
+            if backup is None:
+                first.unlink()
+            else:
+                previous, backup = backup, None
+                # Keep the recovery link on disk if restoring the original also fails.
+                try:
+                    os.replace(previous, first)
+                except OSError as exc:
+                    raise OSError(
+                        f"Could not restore {first}. Previous report at {previous}"
+                    ) from exc
+            raise
+    finally:
+        if backup is not None:
+            backup.unlink(missing_ok=True)
+
+
 def write_reports(
     scored_variants: Iterable[ScoredVariant],
     csv_path: str | Path | None = None,
@@ -245,66 +400,40 @@ def write_reports(
     filter_stats: FilterStats | None = None,
     top_n: int = 20,
     input_name: str = "input.vcf",
+    *,
+    safe_csv: bool = False,
+    configuration: Mapping[str, object] | None = None,
+    protected_paths: Iterable[Path] = (),
 ) -> ReportSummary:
-    """Stream scored variants to CSV via csv.writer while keeping Top-K in O(K) memory via heapq."""
     if top_n < 0:
         raise ValueError("top_n must be >= 0")
-
-    tier_counts: Counter[str] = Counter()
-    type_counts: Counter[str] = Counter()
-    scored_count = 0
-
-    # Min-heap of (score, -index, ScoredVariant) keeps memory O(top_n) and preserves input order on ties.
-    top_heap: list[tuple[float, int, ScoredVariant]] = []
-
-    csv_file = None
-    writer = None
-
-    try:
-        if csv_path is not None:
-            csv_target = Path(csv_path)
-            csv_target.parent.mkdir(parents=True, exist_ok=True)
-            csv_file = csv_target.open("w", encoding="utf-8", newline="")
-            writer = csv.writer(csv_file)
+    paths = [Path(x) for x in (csv_path, html_path) if x is not None]
+    check_paths(protected_paths, paths)
+    tiers: Counter[str] = Counter()
+    kinds: Counter[str] = Counter()
+    heap: list[tuple[float, int, TopVariantRecord]] = []
+    count = 0
+    with _staged(paths) as files:
+        writer = csv.writer(files[Path(csv_path)]) if csv_path is not None else None
+        if writer:
             writer.writerow(CSV_COLUMNS)
-
-        for idx, item in enumerate(scored_variants):
-            scored_count += 1
-            tier_counts[item.tier] += 1
-            type_counts[item.annotated.variant_type] += 1
-
-            if writer is not None:
-                writer.writerow(_variant_to_csv_row(item))
-
-            if top_n > 0:
-                entry = (item.score, -idx, item)
-                if len(top_heap) < top_n:
-                    heapq.heappush(top_heap, entry)
-                elif entry > top_heap[0]:
-                    heapq.heapreplace(top_heap, entry)
-    finally:
-        if csv_file is not None:
-            csv_file.close()
-
-    top_variants = tuple(
-        item for _, _, item in sorted(top_heap, key=lambda x: (x[0], x[1]), reverse=True)
-    )
-    summary = ReportSummary(
-        scored_count=scored_count,
-        tier_counts=dict(tier_counts),
-        type_counts=dict(type_counts),
-        top_variants=top_variants,
-    )
-
-    if html_path is not None:
-        html_target = Path(html_path)
-        html_target.parent.mkdir(parents=True, exist_ok=True)
-        html_content = render_html_report(
-            summary=summary,
-            filter_stats=filter_stats,
-            input_name=input_name,
-            top_n=top_n,
-        )
-        html_target.write_text(html_content, encoding="utf-8")
-
-    return summary
+        for index, item in enumerate(scored_variants):
+            count += 1
+            tiers[item.tier] += 1
+            kinds[item.annotated.variant_type] += 1
+            if filter_stats and item.annotated.unresolved:
+                filter_stats.unresolved_annotations += 1
+            if writer:
+                writer.writerow(_variant_to_csv_row(item, safe_csv))
+            if top_n and (len(heap) < top_n or item.score > heap[0][0]):
+                entry = (item.score, -index, TopVariantRecord.project(item))
+                if len(heap) < top_n:
+                    heapq.heappush(heap, entry)
+                else:
+                    heapq.heapreplace(heap, entry)
+        result = ReportSummary(count, tiers, kinds, tuple(e[2] for e in sorted(heap, reverse=True)))
+        if html_path is not None:
+            files[Path(html_path)].write(
+                render_html_report(result, filter_stats, input_name, top_n, configuration)
+            )
+    return result

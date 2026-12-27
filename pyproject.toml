@@ -1,11 +1,12 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "vcf-filter"
-version = "0.2.0"
-description = "Streaming CLI tool for genomic VCF variant filtering, annotation, and prioritization."
+version = "0.3.0"
+description = "Streaming VCF filtering, annotation extraction and per-ALT ranking."
+license = "MIT"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
@@ -13,7 +14,12 @@ dependencies = []
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "mypy>=1.14",
+    "ruff>=0.11",
+    "coverage>=7.6",
+    "build>=1.2",
 ]
+oracle = ["pysam==0.24.1"]
 
 [project.scripts]
 vcf-filter = "vcf_filter.cli:main"
@@ -23,3 +29,18 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
+[tool.coverage.run]
+branch = true
+source = ["vcf_filter"]

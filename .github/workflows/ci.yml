@@ -2,29 +2,65 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
+    tags: ["v*"]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
-
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+      - run: python -m pip install . "pytest>=8"
+      - run: python -m pytest -q
 
-      - name: Install package with dev dependencies
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -c constraints-dev.txt -e ".[dev,oracle]"
+      - run: ruff check . && ruff format --check .
+      - run: mypy --strict src tests benchmarks
+      - run: python -c "from pysam import bcftools"
+      - run: coverage run -m pytest -q
+      - run: coverage report -m --fail-under=95
+      - run: coverage json -o /tmp/coverage-vcf.json
+      - name: Check statement and branch coverage separately
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-
-      - name: Run pytest
-        run: pytest -v
+          python - <<'PY'
+          import json
+          with open("/tmp/coverage-vcf.json") as data:
+              totals = json.load(data)["totals"]
+          assert totals["covered_lines"] / totals["num_statements"] >= 0.95
+          assert totals["covered_branches"] / totals["num_branches"] >= 0.90
+          PY
+      - run: python -m build
+      - name: Test installed wheel outside the checkout
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          source "$RUNNER_TEMP/smoke/bin/activate"
+          python -m pip install --no-deps dist/*.whl
+          cd "$RUNNER_TEMP"
+          vcf-filter --version
+          vcf-filter "$GITHUB_WORKSPACE/tests/fixtures/sample.vcf" \
+            --strict --min-qual 30 --max-af 0.01 --pass-only --csv demo.csv --html demo.html
+          cmp demo.html "$GITHUB_WORKSPACE/examples/demo_report.html"

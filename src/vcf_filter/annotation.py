@@ -3,7 +3,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
-from vcf_filter.models import Variant
+from .alleles import PLACEHOLDERS, AlleleView, decompose_multiallelic
+from .models import Variant
 
 # Curated subset of clinically actionable genes strictly present in ACMG SF v3.2
 DEFAULT_ACTIONABLE_GENES: frozenset[str] = frozenset(
@@ -38,128 +39,228 @@ _IMPACT_RANK: dict[str, int] = {
 
 
 @dataclass(frozen=True, slots=True)
-class AnnotatedVariant:
-    """Variant enriched with normalized functional, clinical, and frequency annotations."""
+class FunctionalAnnotation:
+    source: str
+    gene: str | None = None
+    impact: str | None = None
+    transcript: str | None = None
+    consequence: str | None = None
 
-    variant: Variant
+
+@dataclass(frozen=True, slots=True)
+class AnnotatedVariant:
+    allele: AlleleView
     variant_type: str
-    gene: str | None
-    impact: str | None
+    effect: FunctionalAnnotation
     clnsig: str | None
+    review_status: str | None
     depth: int | None
     in_dbsnp: bool
     is_actionable_gene: bool
-    min_af: float | None = None
-    af_field: str = "AF"
+    unresolved: bool
+
+    @property
+    def variant(self) -> Variant:
+        return self.allele.variant
+
+    @property
+    def gene(self) -> str | None:
+        return self.effect.gene
+
+    @property
+    def impact(self) -> str | None:
+        return self.effect.impact
+
+    @property
+    def min_af(self) -> float | None:
+        """Compatibility alias for the current ALT frequency."""
+        return self.allele.af
+
+    @property
+    def af_field(self) -> str:
+        return self.allele.af_field
 
 
 def classify_variant_type(ref: str, alt: tuple[str, ...]) -> str:
-    """Classify variant per VCF 4.2/4.3 rules (SNV, INDEL, MNV, SV, BND, SPANNING_DEL, MULTIALLELIC)."""
     if not alt:
         return "UNKNOWN"
     if len(alt) > 1:
         return "MULTIALLELIC"
-
-    allele = alt[0]
-    if allele == "*":
+    a = alt[0]
+    if a in PLACEHOLDERS:
+        return "NON_REF"
+    if a == "*":
         return "SPANNING_DEL"
-    if allele.startswith("<") and allele.endswith(">"):
+    if a.startswith("<") and a.endswith(">"):
         return "SV"
-    if "[" in allele or "]" in allele:
+    if "[" in a or "]" in a or (len(a) > 1 and (a.endswith(".") or a.startswith("."))):
         return "BND"
-    if len(ref) == 1 and len(allele) == 1:
-        return "SNV"
-    if len(ref) != len(allele):
+    if len(ref) != len(a):
         return "INDEL"
-    return "MNV"
+    return "SNV" if len(ref) == 1 else "MNV"
 
 
-def _clean_str(value: str | bool | None) -> str | None:
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip()
-    return None if not cleaned or cleaned == "." else cleaned
+def _clean(raw: str | None) -> str | None:
+    return None if raw is None or raw.strip() in ("", ".") else raw.strip()
 
 
-def _parse_int(value: str | bool | None) -> int | None:
-    raw = _clean_str(value)
-    if raw is None:
-        return None
-    try:
-        return int(raw)
-    except ValueError:
-        return None
+def _minimal(ref: str, alt: str) -> str:
+    """Trim common sequence for VEP. Use only for unambiguous matching."""
+    if not alt.isalpha():
+        return alt
+    left = 0
+    stop = min(len(ref), len(alt))
+    while left < stop and ref[left] == alt[left]:
+        left += 1
+    right = 0
+    while right < stop - left and ref[-1 - right] == alt[-1 - right]:
+        right += 1
+    return alt[left : len(alt) - right] or "-"
 
 
-def parse_snpeff_ann(raw_ann: str | bool | None) -> tuple[str | None, str | None]:
-    """Extract (gene, highest_impact) from standard SnpEff INFO/ANN records."""
-    cleaned = _clean_str(raw_ann)
-    if cleaned is None:
-        return None, None
+def _csq_rows(a: AlleleView, csq: str, columns: tuple[str, ...]) -> Iterator[dict[str, str]]:
+    """Match transcript rows without trusting a stale ALLELE_NUM after splitting."""
+    v = a.variant
+    records = [record.split("|") for record in csq.split(",")]
+    aliases = {a.alt, _minimal(v.ref, a.alt)}
+    number = str(a.alt_index)
+    if "ALLELE_NUM" in columns:
+        # Number=. may preserve the original CSQ for every child of a split site.
+        # Check that each original index has only one allele label.
+        labels: dict[str, str] = {}
+        num_index = columns.index("ALLELE_NUM")
+        allele_index = columns.index("Allele") if "Allele" in columns else None
+        for record in records:
+            num = _clean(record[num_index]) if num_index < len(record) else None
+            if num is None:
+                continue
+            token = (
+                record[allele_index]
+                if allele_index is not None and allele_index < len(record)
+                else ""
+            )
+            if not num.isascii() or not num.isdecimal() or num.startswith("0"):
+                return
+            if labels.setdefault(num, token) != token:
+                return
+        if len(v.alt) == 1 and len(labels) > 1:
+            # Recover only an unambiguous literal match. A minimized indel
+            # alone cannot identify its original allele after splitting.
+            candidates = [n for n, label in labels.items() if label in aliases]
+            if len(candidates) != 1 or labels[candidates[0]] != a.alt:
+                return
+            number = candidates[0]
 
-    best_rank = -1
-    best_gene: str | None = None
-    best_impact: str | None = None
+    for record in records:
+        fields = dict(zip(columns, record, strict=False))
+        token = fields.get("Allele", "")
+        num = _clean(fields.get("ALLELE_NUM"))
+        if num is not None:
+            if num == number and ("Allele" not in columns or token in aliases):
+                yield fields
+        elif token in aliases and not any(
+            token in (alt, _minimal(v.ref, alt))
+            for i, alt in enumerate(v.alt, 1)
+            if i != a.alt_index
+        ):
+            yield fields
 
-    for entry in cleaned.split(","):
-        parts = entry.split("|")
-        if len(parts) < 4:
-            continue
-        impact_token = parts[2].strip().upper()
-        gene_token = parts[3].strip() or None
-        rank = _IMPACT_RANK.get(impact_token, 0)
 
-        if rank > best_rank or (rank == best_rank and best_gene is None and gene_token is not None):
-            best_rank = rank
-            best_impact = impact_token if impact_token in _IMPACT_RANK else None
-            best_gene = gene_token
+def _effects(a: AlleleView) -> Iterator[FunctionalAnnotation]:
+    v = a.variant
+    ann = v.info.get("ANN")
+    if isinstance(ann, str):
+        for record in ann.split(","):
+            parts = record.split("|", 7)
+            if len(parts) >= 4 and parts[0] == a.alt:
+                yield FunctionalAnnotation(
+                    "ANN",
+                    _clean(v.text(parts[3])),
+                    _clean(parts[2].upper()),
+                    _clean(v.text(parts[6])) if len(parts) > 6 else None,
+                    _clean(v.text(parts[1])),
+                )
+    csq = v.info.get("CSQ")
+    spec = v.header.schema.get("CSQ")
+    if isinstance(csq, str) and spec:
+        for fields in _csq_rows(a, csq, spec.fields):
+            yield FunctionalAnnotation(
+                "CSQ",
+                _clean(v.text(fields.get("SYMBOL", ""))),
+                _clean(fields.get("IMPACT", "").upper()),
+                _clean(v.text(fields.get("Feature", ""))),
+                _clean(v.text(fields.get("Consequence", ""))),
+            )
 
-    return best_gene, best_impact
+
+def _select_effect(a: AlleleView) -> tuple[FunctionalAnnotation, bool]:
+    v = a.variant
+    gene = _clean(v.text(a.value("GENE") or ""))
+    impact = _clean((a.value("IMPACT") or "").upper())
+    source = "INFO"
+    geneinfo = a.value("GENEINFO")
+    if gene is None and geneinfo and "|" not in geneinfo and "," not in geneinfo:
+        gene = _clean(v.text(geneinfo.partition(":")[0]))
+        source = "GENEINFO"
+    if gene and impact and source == "INFO":
+        return FunctionalAnnotation(source, gene, impact), False
+    # Accept a complete transcript row only. Never splice columns across genes.
+    best = max(
+        (e for e in _effects(a) if not gene or e.gene == gene),
+        key=lambda e: (_IMPACT_RANK.get(e.impact or "", 0), bool(e.gene)),
+        default=None,
+    )
+    if best:
+        return best, False
+    has_input = any(k in v.info for k in ("ANN", "CSQ", "GENE", "IMPACT", "GENEINFO"))
+    if gene:
+        return FunctionalAnnotation(source, gene), has_input and (
+            "ANN" in v.info or "CSQ" in v.info or bool(impact)
+        )
+    if impact:
+        return FunctionalAnnotation("INFO", impact=impact), False
+    return FunctionalAnnotation("none"), has_input
 
 
 def annotate_variant(
-    variant: Variant,
+    variant: Variant | AlleleView,
     actionable_genes: frozenset[str] = DEFAULT_ACTIONABLE_GENES,
     af_field: str = "AF",
 ) -> AnnotatedVariant:
-    """Extract normalized annotations and cached min_af for a single Variant."""
-    gene = variant.gene
-    impact_raw = _clean_str(variant.info.get("IMPACT"))
-    impact = impact_raw.upper() if impact_raw else None
-
-    if gene is None or impact is None:
-        ann_gene, ann_impact = parse_snpeff_ann(variant.info.get("ANN"))
-        if gene is None:
-            gene = ann_gene
-        if impact is None:
-            impact = ann_impact
-
-    clnsig_raw = _clean_str(variant.info.get("CLNSIG"))
-    clnsig = clnsig_raw.lower().replace(" ", "_") if clnsig_raw else None
-
+    if isinstance(variant, Variant):
+        if len(variant.alt) != 1 or variant.alt[0] in PLACEHOLDERS:
+            raise ValueError("Use annotate_variants for multiallelic or non-variant records")
+        a = next(decompose_multiallelic(variant, af_field))
+    else:
+        a = variant
+    v = a.variant
+    effect, unresolved = _select_effect(a)
+    clnsig = a.value("CLNSIG")
+    review = a.value("CLNREVSTAT")
+    depth = v.info.get("DP")
+    if v.is_multiallelic and "CLNSIG" in v.info and clnsig is None:
+        unresolved = True
     return AnnotatedVariant(
-        variant=variant,
-        variant_type=classify_variant_type(variant.ref, variant.alt),
-        gene=gene,
-        impact=impact,
-        clnsig=clnsig,
-        depth=_parse_int(variant.info.get("DP")),
-        in_dbsnp=bool(variant.info.get("DB", False)),
-        is_actionable_gene=bool(gene and gene.upper() in actionable_genes),
-        min_af=variant.get_min_af(af_field),
-        af_field=af_field,
+        a,
+        classify_variant_type(v.ref, (a.alt,)),
+        effect,
+        clnsig.lower().replace(" ", "_") if clnsig else None,
+        v.text(review) if review else None,
+        int(depth) if isinstance(depth, str) and depth.isdecimal() and len(depth) <= 10 else None,
+        v.info.get("DB") is True,
+        bool(effect.gene and effect.gene.upper() in actionable_genes),
+        unresolved,
     )
 
 
 def annotate_variants(
-    variants: Iterable[Variant],
+    variants: Iterable[Variant | AlleleView],
     actionable_genes: frozenset[str] = DEFAULT_ACTIONABLE_GENES,
     af_field: str = "AF",
 ) -> Iterator[AnnotatedVariant]:
-    """Stream AnnotatedVariant objects from an iterable of Variant objects."""
-    for variant in variants:
-        yield annotate_variant(
-            variant,
-            actionable_genes=actionable_genes,
-            af_field=af_field,
-        )
+    for item in variants:
+        if isinstance(item, Variant):
+            for a in decompose_multiallelic(item, af_field):
+                yield annotate_variant(a, actionable_genes)
+        else:
+            yield annotate_variant(item, actionable_genes)
