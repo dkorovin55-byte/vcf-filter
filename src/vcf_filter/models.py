@@ -29,7 +29,7 @@ def parse_info(raw_info: str) -> dict[str, str | bool]:
         return parsed
     for entry in raw_info.split(";"):
         key, sep, value = entry.partition("=")
-        if not KEY.fullmatch(key) or (sep and not value):
+        if not KEY.fullmatch(key) or (sep and (not value or "=" in value)):
             raise VCFParseError(f"Invalid INFO entry {entry!r}")
         if key in parsed:
             raise VCFParseError(f"Duplicate INFO key {key}")
@@ -101,6 +101,22 @@ class Variant:
     )
     _gt_cache: Genotypes | None = field(default=None, init=False, repr=False, compare=False)
 
+    _slots: Mapping[str, tuple[str, ...]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def annotation_slots(self, key: str) -> tuple[str, ...]:
+        if self._slots is not None and key in self._slots:
+            return self._slots[key]
+        raw = self.info[key]
+        if not isinstance(raw, str):
+            raise self.error(f"Expected values for {key}")
+        values = tuple(raw.split(","))
+        if "" in values:
+            raise self.error(f"Invalid {key} cardinality")
+        object.__setattr__(self, "_slots", MappingProxyType({**(self._slots or {}), key: values}))
+        return values
+
     def error(self, message: str) -> VCFParseError:
         return VCFParseError(f"Line {self.line_num} ({self.chrom}:{self.pos}): {message}")
 
@@ -155,9 +171,14 @@ class Variant:
                     not FLOAT.fullmatch(token)
                     or not math.isfinite(val := float(token))
                     or not 0 <= val <= 1
+                    or (
+                        val == 0
+                        and token.startswith("-")
+                        and any(c in "123456789" for c in re.split("[Ee]", token)[0])
+                    )
                 ):
                     raise self.error(f"Out-of-range or non-finite {af_field} value {token!r}")
-                values.append(val)
+                values.append(val or 0.0)
         result = tuple(values)
         object.__setattr__(self, "_af_cache", (af_field, result))
         return result
@@ -211,6 +232,7 @@ class Variant:
                 elif (
                     piece.isascii()
                     and piece.isdecimal()
+                    and not piece.startswith("0")
                     and len(piece) <= 10
                     and 1 <= int(piece) <= len(self.alt)
                 ):

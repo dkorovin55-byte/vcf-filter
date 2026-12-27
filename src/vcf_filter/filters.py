@@ -29,6 +29,8 @@ class FilterConfig:
             raise ValueError("--max-af must be between 0.0 and 1.0.")
         if not KEY.fullmatch(self.af_field):
             raise ValueError("--af-field must be a non-empty INFO key.")
+        if isinstance(self.chroms, str):
+            raise TypeError("chroms must be a collection of chromosome names, not a string")
         if self.chroms is not None:
             object.__setattr__(self, "chroms", frozenset(self.chroms))
 

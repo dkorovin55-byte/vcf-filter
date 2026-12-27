@@ -75,7 +75,7 @@ def test_parse_missing_qual_af_and_filter() -> None:
     assert mecp2.is_pass is False
 
 
-def test_parse_gzip_and_bgz_by_magic_bytes(tmp_path: Path) -> None:
+def test_gzip_detected_even_with_bgz_suffix(tmp_path: Path) -> None:
     raw_bytes = SAMPLE_VCF.read_bytes()
     for filename in ("sample.vcf.gz", "sample.vcf.bgz"):
         compressed = tmp_path / filename

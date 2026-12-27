@@ -118,82 +118,119 @@ def _minimal(ref: str, alt: str) -> str:
     return alt[left : len(alt) - right] or "-"
 
 
-def _csq_rows(a: AlleleView, csq: str, columns: tuple[str, ...]) -> Iterator[dict[str, str]]:
-    """Match transcript rows without trusting a stale ALLELE_NUM after splitting."""
-    v = a.variant
-    records = [record.split("|") for record in csq.split(",")]
-    aliases = {a.alt, _minimal(v.ref, a.alt)}
-    number = str(a.alt_index)
-    if "ALLELE_NUM" in columns:
-        # Number=. may preserve the original CSQ for every child of a split site.
-        # Check that each original index has only one allele label.
-        labels: dict[str, str] = {}
-        num_index = columns.index("ALLELE_NUM")
-        allele_index = columns.index("Allele") if "Allele" in columns else None
-        for record in records:
-            num = _clean(record[num_index]) if num_index < len(record) else None
-            if num is None:
-                continue
-            token = (
-                record[allele_index]
-                if allele_index is not None and allele_index < len(record)
-                else ""
-            )
-            if not num.isascii() or not num.isdecimal() or num.startswith("0"):
+def _label(value: str) -> str:
+    # Contig names, symbolic IDs and other non-sequence tokens remain case-sensitive.
+    return value.upper() if value.isalpha() else value
+
+
+def _aliases(v: Variant) -> dict[str, set[int]]:
+    """Index original, site-wide VEP anchor-trim and pairwise minimal labels."""
+    ref = v.ref.upper()
+    alts = [_label(x) for x in v.alt]
+    trim = all(x.isalpha() and x[0] == ref[0] for x in alts)
+    owners: dict[str, set[int]] = {}
+    for i, x in enumerate(alts, 1):
+        names = {x, _minimal(ref, x)}
+        if trim:
+            names.add(x[1:] or "-")
+        for name in names:
+            owners.setdefault(name, set()).add(i)
+    return owners
+
+
+def _csq_rows(
+    v: Variant, csq: str, columns: tuple[str, ...]
+) -> Iterator[tuple[int, dict[str, str]]]:
+    # Validate the whole site before yielding. A late conflicting row must
+    # invalidate an earlier candidate before that candidate can be ranked.
+    owners = _aliases(v)
+    rows: list[tuple[str, str | None, dict[str, str]]] = []
+    labels: dict[str, str] = {}
+    by_number = "ALLELE_NUM" in columns
+    by_label = "Allele" in columns
+    for entry in csq.split(","):
+        fields = entry.split("|")
+        if len(fields) != len(columns):
+            return
+        row = dict(zip(columns, fields, strict=True))
+        token = _label(row.get("Allele", ""))
+        num = _clean(row.get("ALLELE_NUM"))
+        if by_label and not _clean(token):
+            return
+        if num is not None:
+            if not num.isascii() or not num.isdecimal() or num.startswith("0") or len(num) > 10:
                 return
             if labels.setdefault(num, token) != token:
                 return
-        if len(v.alt) == 1 and len(labels) > 1:
-            # Recover only an unambiguous literal match. A minimized indel
-            # alone cannot identify its original allele after splitting.
-            candidates = [n for n, label in labels.items() if label in aliases]
-            if len(candidates) != 1 or labels[candidates[0]] != a.alt:
-                return
-            number = candidates[0]
-
-    for record in records:
-        fields = dict(zip(columns, record, strict=False))
-        token = fields.get("Allele", "")
-        num = _clean(fields.get("ALLELE_NUM"))
+        elif token not in owners:
+            return
+        rows.append((token, num, row))
+    if by_number and labels and any(n is None for _, n, _ in rows):
+        return
+    if len(v.alt) == 1 and len(labels) > 1:
+        # bcftools can retain every original Number=. row on a split child.
+        matches = [n for n, t in labels.items() if t in owners]
+        if len(matches) != 1 or labels[matches[0]] != _label(v.alt[0]):
+            return
+        for _, n, row in rows:
+            if n == matches[0]:
+                yield 1, row
+        return
+    # Without usable indices, two labels mapping to one ALT may be different
+    # source alleles. Never resolve that collision by taking the higher impact.
+    candidates: dict[int, set[str]] = {}
+    for token, num, _ in rows:
+        if num is None:
+            for i in owners[token]:
+                candidates.setdefault(i, set()).add(token)
+        elif int(num) > len(v.alt) or (by_label and int(num) not in owners.get(token, set())):
+            return
+    for token, num, row in rows:
         if num is not None:
-            if num == number and ("Allele" not in columns or token in aliases):
-                yield fields
-        elif token in aliases and not any(
-            token in (alt, _minimal(v.ref, alt))
-            for i, alt in enumerate(v.alt, 1)
-            if i != a.alt_index
-        ):
-            yield fields
+            yield int(num), row
+        elif len(owners[token]) == 1:
+            i = next(iter(owners[token]))
+            if len(candidates[i]) == 1:
+                yield i, row
 
 
-def _effects(a: AlleleView) -> Iterator[FunctionalAnnotation]:
-    v = a.variant
+def _effects(v: Variant) -> dict[int, list[FunctionalAnnotation]]:
+    result: dict[int, list[FunctionalAnnotation]] = {}
     ann = v.info.get("ANN")
     if isinstance(ann, str):
+        literal = {_label(x): i for i, x in enumerate(v.alt, 1)}
         for record in ann.split(","):
             parts = record.split("|", 7)
-            if len(parts) >= 4 and parts[0] == a.alt:
-                yield FunctionalAnnotation(
-                    "ANN",
-                    _clean(v.text(parts[3])),
-                    _clean(parts[2].upper()),
-                    _clean(v.text(parts[6])) if len(parts) > 6 else None,
-                    _clean(v.text(parts[1])),
+            i = literal.get(_label(parts[0]))
+            if i is not None and len(parts) >= 4:
+                result.setdefault(i, []).append(
+                    FunctionalAnnotation(
+                        "ANN",
+                        _clean(v.text(parts[3])),
+                        _clean(parts[2].upper()),
+                        _clean(v.text(parts[6])) if len(parts) > 6 else None,
+                        _clean(v.text(parts[1])),
+                    )
                 )
     csq = v.info.get("CSQ")
     spec = v.header.schema.get("CSQ")
     if isinstance(csq, str) and spec:
-        for fields in _csq_rows(a, csq, spec.fields):
-            yield FunctionalAnnotation(
-                "CSQ",
-                _clean(v.text(fields.get("SYMBOL", ""))),
-                _clean(fields.get("IMPACT", "").upper()),
-                _clean(v.text(fields.get("Feature", ""))),
-                _clean(v.text(fields.get("Consequence", ""))),
+        for index, fields in _csq_rows(v, csq, spec.fields):
+            result.setdefault(index, []).append(
+                FunctionalAnnotation(
+                    "CSQ",
+                    _clean(v.text(fields.get("SYMBOL", ""))),
+                    _clean(fields.get("IMPACT", "").upper()),
+                    _clean(v.text(fields.get("Feature", ""))),
+                    _clean(v.text(fields.get("Consequence", ""))),
+                )
             )
+    return result
 
 
-def _select_effect(a: AlleleView) -> tuple[FunctionalAnnotation, bool]:
+def _select_effect(
+    a: AlleleView, effects: Iterable[FunctionalAnnotation]
+) -> tuple[FunctionalAnnotation, bool]:
     v = a.variant
     gene = _clean(v.text(a.value("GENE") or ""))
     impact = _clean((a.value("IMPACT") or "").upper())
@@ -206,7 +243,7 @@ def _select_effect(a: AlleleView) -> tuple[FunctionalAnnotation, bool]:
         return FunctionalAnnotation(source, gene, impact), False
     # Accept a complete transcript row only. Never splice columns across genes.
     best = max(
-        (e for e in _effects(a) if not gene or e.gene == gene),
+        (e for e in effects if not gene or e.gene == gene),
         key=lambda e: (_IMPACT_RANK.get(e.impact or "", 0), bool(e.gene)),
         default=None,
     )
@@ -218,7 +255,9 @@ def _select_effect(a: AlleleView) -> tuple[FunctionalAnnotation, bool]:
             "ANN" in v.info or "CSQ" in v.info or bool(impact)
         )
     if impact:
-        return FunctionalAnnotation("INFO", impact=impact), False
+        return FunctionalAnnotation("INFO", impact=impact), any(
+            k in v.info for k in ("GENE", "GENEINFO", "ANN", "CSQ")
+        )
     return FunctionalAnnotation("none"), has_input
 
 
@@ -234,9 +273,24 @@ def annotate_variant(
     else:
         a = variant
     v = a.variant
-    effect, unresolved = _select_effect(a)
+    return _annotate(a, actionable_genes, _effects(v).get(a.alt_index, []))
+
+
+def _annotate(
+    a: AlleleView, actionable_genes: frozenset[str], effects: Iterable[FunctionalAnnotation]
+) -> AnnotatedVariant:
+    v = a.variant
+    effect, unresolved = _select_effect(a, effects)
     clnsig = a.value("CLNSIG")
     review = a.value("CLNREVSTAT")
+    geneinfo = a.value("GENEINFO")
+    if geneinfo and (clnsig or review):
+        symbols = {
+            v.text(x.partition(":")[0]).upper() for x in geneinfo.replace("|", ",").split(",")
+        }
+        if len(symbols) != 1 or (effect.gene and effect.gene.upper() not in symbols):
+            clnsig = review = None
+            unresolved = True
     depth = v.info.get("DP")
     if v.is_multiallelic and "CLNSIG" in v.info and clnsig is None:
         unresolved = True
@@ -244,9 +298,11 @@ def annotate_variant(
         a,
         classify_variant_type(v.ref, (a.alt,)),
         effect,
-        clnsig.lower().replace(" ", "_") if clnsig else None,
+        v.text(clnsig).lower() if clnsig else None,
         v.text(review) if review else None,
-        int(depth) if isinstance(depth, str) and depth.isdecimal() and len(depth) <= 10 else None,
+        int(depth)
+        if isinstance(depth, str) and depth.isascii() and depth.isdecimal() and len(depth) <= 10
+        else None,
         v.info.get("DB") is True,
         bool(effect.gene and effect.gene.upper() in actionable_genes),
         unresolved,
@@ -258,9 +314,15 @@ def annotate_variants(
     actionable_genes: frozenset[str] = DEFAULT_ACTIONABLE_GENES,
     af_field: str = "AF",
 ) -> Iterator[AnnotatedVariant]:
+    previous: Variant | None = None
+    index: dict[int, list[FunctionalAnnotation]] = {}
     for item in variants:
-        if isinstance(item, Variant):
-            for a in decompose_multiallelic(item, af_field):
-                yield annotate_variant(a, actionable_genes)
-        else:
-            yield annotate_variant(item, actionable_genes)
+        v = item if isinstance(item, Variant) else item.variant
+        if v is not previous:
+            index = _effects(v)
+            previous = v
+        views: Iterable[AlleleView] = (
+            decompose_multiallelic(item, af_field) if isinstance(item, Variant) else (item,)
+        )
+        for a in views:
+            yield _annotate(a, actionable_genes, index.get(a.alt_index, []))
