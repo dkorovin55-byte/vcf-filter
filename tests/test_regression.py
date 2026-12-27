@@ -43,7 +43,10 @@ def test_preserve_files(tmp_path: Path, mode: str) -> None:
     src = source(tmp_path)
     dst = tmp_path / "report"
     if mode == "hardlink":
-        dst.hardlink_to(src)
+        try:
+            dst.hardlink_to(src)
+        except PermissionError as exc:
+            pytest.skip(f"Cannot create hard links: {exc.errno}")
     args = {
         "csv": ["--csv", src],
         "html": ["--html", src],
@@ -259,7 +262,7 @@ def test_absent_key_is_not_an_observed_frequency(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
     )
-    assert proc.returncode == 0 and "AF_typo" in proc.stderr
+    assert proc.returncode == 2 and "AF_typo" in proc.stderr
 
 
 @pytest.mark.parametrize("value", ["nan", "inf", "-0.1", "1.1"])
@@ -329,8 +332,8 @@ def test_raw_and_decoded_escapes() -> None:
 def test_checked_bgzf_eof(tmp_path: Path) -> None:
     p = tmp_path / "file.bgz"
     p.write_bytes(bgzf_block(VCF.encode()))
-    with pytest.warns(RuntimeWarning, match="BGZF EOF"):
-        assert len(list(iter_variants(p))) == 1
+    with pytest.raises(VCFParseError, match="BGZF EOF"):
+        list(iter_variants(p))
     with pytest.raises(VCFParseError, match="BGZF EOF"):
         list(iter_variants(p, strict=True))
     p.write_bytes(bgzf_block(VCF.encode()) + bgzf_block(b""))
@@ -376,9 +379,18 @@ def test_incompatible_af_and_pre_header_data(tmp_path: Path) -> None:
 def test_symlink_and_panel_alias(tmp_path: Path) -> None:
     src = source(tmp_path)
     alias = tmp_path / "copy"
-    alias.symlink_to(src)
+    try:
+        alias.symlink_to(src)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) not in (5, 1314):
+            raise
+        pytest.skip("No permission to create symlink")
     assert main([str(src), "--html", str(alias)]) == 2
     assert alias.is_symlink() and src.read_text() == VCF
+
+
+def test_panel_alias(tmp_path: Path) -> None:
+    src = source(tmp_path)
     genes = tmp_path / "panel"
     genes.write_text("# test\nabc\n")
     assert main([str(src), "--csv", str(genes), "--gene-panel", str(genes)]) == 2
@@ -434,15 +446,18 @@ def test_second_publish_failure(
     if existing:
         csv_path.write_text("old csv")
     original = set(tmp_path.iterdir())
+    calls: list[Path] = []
     replace_file = os.replace
 
     def fail_html(a: str | Path, b: Path) -> None:
+        calls.append(b)
         if b == html_path:
             raise OSError("simulated second rename failure")
         replace_file(a, b)
 
     monkeypatch.setattr(os, "replace", fail_html)
     assert main([str(src), "--csv", str(csv_path), "--html", str(html_path)]) == 1
+    assert calls == [csv_path, html_path] + ([csv_path] if existing else [])
     assert set(tmp_path.iterdir()) == original
     if existing:
         assert csv_path.read_text() == "old csv"
@@ -453,3 +468,12 @@ def test_placeholder_gt_skips_info() -> None:
     v = parse_variant_line("1\t10\t.\tA\tG,<NON_REF>\t50\tPASS\tAF=bad\tGT\t0/2")
     assert evaluate_variant(v, FilterConfig(exclude_hom_ref=True)) == "genotype"
     assert v._info_cache is None
+
+
+def test_invalid_bgzf_boundary(tmp_path: Path) -> None:
+    data = bgzf_block(VCF.encode())
+    p = tmp_path / "malformed.bgz"
+    for size in (1, len(data), len(data) + 40):
+        p.write_bytes(data[:16] + struct.pack("<H", size) + data[18:] + bgzf_block(b""))
+        with pytest.raises(VCFParseError, match="BGZF"):
+            list(iter_variants(p, strict=True))

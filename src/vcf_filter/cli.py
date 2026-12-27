@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import signal
 import sys
 import zlib
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
+from types import FrameType
 
 from vcf_filter import __version__
 from vcf_filter.annotation import DEFAULT_ACTIONABLE_GENES, annotate_variants
@@ -13,6 +15,8 @@ from vcf_filter.filters import FilterConfig, FilterStats, filter_variants
 from vcf_filter.parser import VCFParseError, open_vcf_stream
 from vcf_filter.reporting import write_reports
 from vcf_filter.scoring import SCORING_VERSION, score_variants
+
+from .alleles import AlleleView
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -40,8 +44,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--af-field",
         type=str,
-        default="AF",
-        help="INFO key containing allele frequency (default: AF; e.g. gnomAD_AF, AF_popmax).",
+        default=None,
+        help="INFO frequency key (default AF). An explicit key requires a measured value if ALTs reach the AF check.",
     )
     parser.add_argument(
         "--pass-only",
@@ -95,7 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Validate INFO, AF and genotypes before filtering. Require BGZF EOF.",
+        help="Validate INFO, AF, genotypes, record terminators and BGZF boundaries before filtering.",
     )
     parser.add_argument(
         "--safe-csv",
@@ -114,7 +118,7 @@ def _config(args: argparse.Namespace) -> FilterConfig:
     return FilterConfig(
         min_qual=args.min_qual,
         max_af=args.max_af,
-        af_field=args.af_field.strip(),
+        af_field=args.af_field.strip() if args.af_field is not None else "AF",
         pass_only=args.pass_only,
         keep_missing_qual=args.keep_missing_qual,
         keep_missing_af=not args.drop_missing_af,
@@ -133,7 +137,18 @@ def _panel(path: Path | None) -> frozenset[str]:
     return genes
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _checked_af(
+    items: Iterable[AlleleView], stats: FilterStats, config: FilterConfig, explicit: bool
+) -> Iterator[AlleleView]:
+    # Run after consumption but before the staged files are published.
+    yield from items
+    if explicit and stats.alleles_evaluated and stats.missing_af == stats.alleles_evaluated:
+        raise VCFParseError(
+            f"No measured INFO/{config.af_field} in evaluated ALTs; check --af-field (case-sensitive)."
+        )
+
+
+def _run(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     stats = FilterStats()
     try:
@@ -161,18 +176,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "Strict": args.strict,
                 "Chromosomes": ", ".join(sorted(config.chroms or ())) or "all",
                 "Panel": args.gene_panel.name if args.gene_panel else "ACMG SF v3.2 subset",
-                "Gene symbols": ", ".join(sorted(panel)),
+                "Gene symbols": ", ".join(sorted(panel))
+                if len(panel) <= 50
+                else f"{len(panel)} symbols (see panel file)",
+                "Safe CSV": args.safe_csv,
                 "Annotations": "INFO / ANN / CSQ / GENEINFO",
             }
             filtered = filter_variants(records, config, stats)
-            pipeline = score_variants(annotate_variants(filtered, panel))
+            checked = _checked_af(filtered, stats, config, args.af_field is not None)
+            pipeline = score_variants(annotate_variants(checked, panel))
             summary = write_reports(
                 pipeline,
                 args.csv,
                 args.html,
                 stats,
                 args.top_n if args.html else min(args.top_n, 1),
-                args.input.name,
+                args.input.name.encode("utf-8", "backslashreplace").decode(),
                 configuration=settings,
                 safe_csv=args.safe_csv,
                 protected_paths=[p for p in (args.input, args.gene_panel) if p is not None],
@@ -221,6 +240,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.html:
         print(f"HTML report saved to: {args.html}")
     return 0
+
+
+def _terminate(signum: int, frame: FrameType | None) -> None:
+    raise SystemExit(128 + signum)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        if argv is not None or signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
+            return _run(argv)
+        old = signal.signal(signal.SIGTERM, _terminate)
+        try:
+            return _run(argv)
+        finally:
+            signal.signal(signal.SIGTERM, old)
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+    except BrokenPipeError:
+        return 1
 
 
 if __name__ == "__main__":

@@ -27,13 +27,16 @@ class AlleleView:
             return None
         spec = v.header.schema.get(key)
         if spec and spec.number in ("A", "R"):
-            values = raw.split(",")
+            values = v.annotation_slots(key)
             offset = int(spec.number == "R")
-            if len(values) != len(v.alt) + offset or "" in values:
+            if len(values) != len(v.alt) + offset:
                 raise v.error(f"Invalid {key} cardinality")
             value = values[self.alt_index - 1 + offset]
             return None if value == "." else value
-        if v.is_multiallelic:
+        # ALTs are unique. More than two placeholders cannot occur.
+        if v.is_multiallelic and (
+            len(v.alt) > len(PLACEHOLDERS) + 1 or sum(x not in PLACEHOLDERS for x in v.alt) != 1
+        ):
             return None
         return raw
 

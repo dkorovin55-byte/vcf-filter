@@ -6,14 +6,13 @@ from dataclasses import dataclass
 
 from vcf_filter.annotation import AnnotatedVariant
 
-SCORING_VERSION = "2.0"
+SCORING_VERSION = "2.1"
 
 CLNSIG_WEIGHTS: dict[str, float] = {
     "pathogenic": 45.0,
     "pathogenic/likely_pathogenic": 40.0,
     "likely_pathogenic": 35.0,
     "conflicting_classifications_of_pathogenicity": 10.0,
-    "conflicting_interpretations_of_pathogenicity": 10.0,
     "uncertain_significance": 10.0,
     "likely_benign": -10.0,
     "benign/likely_benign": -15.0,
@@ -55,20 +54,26 @@ def resolve_clnsig_weight(clnsig: str | None) -> float | None:
     """Resolve exact and compound ClinVar CLNSIG terms to a deterministic weight."""
     if not clnsig:
         return None
+    # Low penetrance labels are distinct ClinVar terms, outside model 2.1.
+    clnsig = re.sub(
+        r"(?i)\b(likely_pathogenic|pathogenic),[ _]*low[ _]penetrance\b",
+        r"\1_low_penetrance",
+        clnsig,
+    )
     terms = {x.strip().lower().replace(" ", "_") for x in _CLNSIG_SPLIT_RE.split(clnsig)}
     if any(x.startswith("conflicting_") for x in terms):
-        return 10.0
+        return CLNSIG_WEIGHTS["conflicting_classifications_of_pathogenicity"]
     pathogenic = terms & {"pathogenic", "likely_pathogenic"}
     benign = terms & {"benign", "likely_benign"}
     if pathogenic and benign:
-        return 10.0
+        return CLNSIG_WEIGHTS["conflicting_classifications_of_pathogenicity"]
     if len(pathogenic) == 2:
         return CLNSIG_WEIGHTS["pathogenic/likely_pathogenic"]
     if len(benign) == 2:
         return CLNSIG_WEIGHTS["benign/likely_benign"]
     if pathogenic or benign:
         return CLNSIG_WEIGHTS[next(iter(pathogenic or benign))]
-    return 10.0 if "uncertain_significance" in terms else None
+    return CLNSIG_WEIGHTS["uncertain_significance"] if "uncertain_significance" in terms else None
 
 
 def score_variant(annotated: AnnotatedVariant) -> ScoredVariant:

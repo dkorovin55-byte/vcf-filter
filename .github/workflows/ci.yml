@@ -11,13 +11,22 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -41,7 +50,13 @@ jobs:
       - run: ruff check . && ruff format --check .
       - run: mypy --strict src tests benchmarks
       - run: python -c "from pysam import bcftools"
-      - run: coverage run -m pytest -q
+      - run: coverage run -m pytest -q -rs --junitxml=/tmp/results.xml
+      - name: Require all oracle and filesystem tests
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          assert not ET.parse("/tmp/results.xml").findall(".//skipped")
+          PY
       - run: coverage report -m --fail-under=95
       - run: coverage json -o /tmp/coverage-vcf.json
       - name: Check statement and branch coverage separately
@@ -60,6 +75,13 @@ jobs:
           source "$RUNNER_TEMP/smoke/bin/activate"
           python -m pip install --no-deps dist/*.whl
           cd "$RUNNER_TEMP"
+          python - <<'PY'
+          from importlib.metadata import version
+          from importlib.resources import files
+          from vcf_filter import __version__
+          assert version("vcf-filter") == __version__
+          assert files("vcf_filter").joinpath("py.typed").is_file()
+          PY
           vcf-filter --version
           vcf-filter "$GITHUB_WORKSPACE/tests/fixtures/sample.vcf" \
             --strict --min-qual 30 --max-af 0.01 --pass-only --csv demo.csv --html demo.html

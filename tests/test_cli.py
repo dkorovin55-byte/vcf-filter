@@ -87,12 +87,12 @@ def test_cli_invalid_max_af(capsys: pytest.CaptureFixture[str]) -> None:
 def test_cli_malformed_vcf(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     bad_vcf = tmp_path / "bad.vcf"
     bad_vcf.write_text(
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\tbad_pos\t.\tA\tG\t50\tPASS\t.\n"
+        "##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\tbad_pos\t.\tA\tG\t50\tPASS\t.\n"
     )
 
     exit_code = main([str(bad_vcf)])
     assert exit_code == 2
-    assert "VCF format error" in capsys.readouterr().err
+    assert "invalid POS" in capsys.readouterr().err
 
 
 def test_cli_binary_non_utf8_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

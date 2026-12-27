@@ -46,3 +46,26 @@ def test_csq_after_bcftools_split(tmp_path: Path) -> None:
             ("G", "BRCA1", "HIGH", 35.0),
             ("T", "OTHER", "LOW", 25.0),
         ]
+
+
+@pytest.mark.parametrize(
+    "alt,af", [("C,CT", "0.5,0.001"), ("G,*", ".,0.001"), ("G,<NON_REF>", "0.001,.")]
+)
+def test_split_indels_missing_and_placeholders(tmp_path: Path, alt: str, af: str) -> None:
+    bcftools = pytest.importorskip("pysam.bcftools")
+    original = tmp_path / "site.vcf"
+    ref = "CTT" if alt == "C,CT" else "A"
+    original.write_text(
+        "##fileformat=VCFv4.3\n##contig=<ID=1,length=1000>\n"
+        '##INFO=<ID=AF,Number=A,Type=Float,Description="Frequency">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"1\t40\t.\t{ref}\t{alt}\t60\tPASS\tAF={af}\n"
+    )
+    split = tmp_path / "split.vcf"
+    split.write_text(bcftools.norm("-m", "-any", str(original)))
+    expected = [
+        row.split("\t") for row in bcftools.query("-f", "%ALT\t%INFO/AF\n", str(split)).splitlines()
+    ]
+    assert [
+        (x.alt, x.af) for x in filter_variants(iter_variants(original, strict=True), FilterConfig())
+    ] == [(a, None if value == "." else float(value)) for a, value in expected if a != "<NON_REF>"]

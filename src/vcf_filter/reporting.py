@@ -4,6 +4,8 @@ import csv
 import heapq
 import html
 import os
+import shutil
+import stat
 import tempfile
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
@@ -192,6 +194,8 @@ def render_html_report(
                 "Evaluated for AF": s.alleles_evaluated,
                 "Passed": s.alleles_passed,
                 "Missing AF": s.missing_af,
+                "Measured AF": s.alleles_evaluated - s.missing_af,
+                "GT unavailable (filter requested)": s.gt_unavailable,
                 "Unresolved (passed)": s.unresolved_annotations,
             },
         )
@@ -251,7 +255,6 @@ def render_html_report(
     header h1 {{ margin: 0 0 4px; font-size: 1.65rem; }}
     header p {{ margin: 0; color: var(--muted); font-size: 0.95rem; }}
     .grid-4 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }}
-    .grid-5 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }}
     .card, .panel {{
       background: var(--card); border: 1px solid var(--border); border-radius: 10px;
       padding: 16px 18px; margin-bottom: 18px;
@@ -353,6 +356,10 @@ def _staged(paths: list[Path]) -> Iterator[dict[Path, IO[str]]]:
                 files[target] = f
             yield files
         # Both files are closed and flushed before the first per-file replacement.
+        if os.name == "posix":
+            for target, handle in files.items():
+                if target.exists():
+                    os.chmod(handle.name, stat.S_IMODE(target.stat().st_mode) & 0o777)
         _publish(files)
 
 
@@ -365,29 +372,43 @@ def _publish(files: dict[Path, IO[str]]) -> None:
         os.replace(files[first].name, first)
         return
     second = rest[0]
-    # Hard-link the previous CSV in the same directory, without copying a large report.
-    # If this is unsupported, fail before replacing either file.
+    # Inspect the staged paths to distinguish interruption before and after
+    # each rename. Only safe in a trusted single-writer directory.
+    staged_csv = Path(files[first].name)
+    staged_html = Path(files[second].name)
     backup: Path | None = None
     if first.exists():
-        backup = Path(files[first].name + ".previous")
-        os.link(first, backup)
-    try:
-        os.replace(files[first].name, first)
+        backup = Path(str(staged_csv) + ".previous")
         try:
-            os.replace(files[second].name, second)
+            os.link(first, backup)
+        except FileExistsError:
+            raise
         except OSError:
+            # Filesystems without hard links can still support atomic replacement.
+            with tempfile.NamedTemporaryFile(dir=first.parent, delete=False) as copy:
+                backup = Path(copy.name)
+            try:
+                shutil.copyfile(first, backup)
+                shutil.copymode(first, backup)
+            except BaseException:
+                backup.unlink(missing_ok=True)
+                raise
+    try:
+        os.replace(staged_csv, first)
+        os.replace(staged_html, second)
+    except BaseException:
+        if not staged_csv.exists() and staged_html.exists():
             if backup is None:
                 first.unlink()
             else:
                 previous, backup = backup, None
-                # Keep the recovery link on disk if restoring the original also fails.
                 try:
                     os.replace(previous, first)
                 except OSError as exc:
                     raise OSError(
                         f"Could not restore {first}. Previous report at {previous}"
                     ) from exc
-            raise
+        raise
     finally:
         if backup is not None:
             backup.unlink(missing_ok=True)
@@ -403,12 +424,14 @@ def write_reports(
     *,
     safe_csv: bool = False,
     configuration: Mapping[str, object] | None = None,
-    protected_paths: Iterable[Path] = (),
+    protected_paths: Iterable[Path] | None = None,
 ) -> ReportSummary:
     if top_n < 0:
         raise ValueError("top_n must be >= 0")
     paths = [Path(x) for x in (csv_path, html_path) if x is not None]
-    check_paths(protected_paths, paths)
+    if protected_paths is None and any(p.exists() for p in paths):
+        raise ValueError("Pass protected_paths=[input_path] before replacing existing reports")
+    check_paths(protected_paths or (), paths)
     tiers: Counter[str] = Counter()
     kinds: Counter[str] = Counter()
     heap: list[tuple[float, int, TopVariantRecord]] = []

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import gzip
 import io
+import math
 import re
-import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -29,36 +29,50 @@ _MATE = r"(?:\[[^\s\[\]]+:[0-9]+\[|\][^\s\[\]]+:[0-9]+\])"
 _ALT = re.compile(rf"(?:{_SEQ}|\*|<[^<>,\s]+>|\.{_SEQ}|{_SEQ}\.|{_SEQ}{_MATE}|{_MATE}{_SEQ})")
 
 
-def _is_bgzf(raw: BinaryIO) -> bool:
-    raw.seek(0)
+def _bgzf_size(raw: BinaryIO) -> int | None:
     head = raw.read(12)
-    if len(head) < 12 or not head[3] & 4:
-        return False
+    if len(head) < 12 or head[:3] != GZIP_MAGIC + b"\x08" or not head[3] & 4:
+        return None
     extra = raw.read(int.from_bytes(head[10:12], "little"))
     i = 0
     while i + 4 <= len(extra):
         size = int.from_bytes(extra[i + 2 : i + 4], "little")
         if extra[i : i + 2] == b"BC" and size == 2 and i + 6 <= len(extra):
-            return True
+            block_size = 1 + int.from_bytes(extra[i + 4 : i + 6], "little")
+            if block_size < len(extra) + 22:
+                raise VCFParseError("Invalid BGZF BSIZE")
+            return block_size
         i += 4 + size
-    return False
+    return None
 
 
 @contextmanager
 def _open_vcf(path: str | Path, strict: bool) -> Iterator[TextIO]:
     with Path(path).open("rb") as raw:
         compressed = raw.read(2) == GZIP_MAGIC
-        if compressed and _is_bgzf(raw):
+        raw.seek(0)
+        first_size = _bgzf_size(raw) if compressed else None
+        if first_size is not None:
             length = raw.seek(0, 2)
             raw.seek(max(0, length - len(BGZF_EOF)))
             if raw.read() != BGZF_EOF:
                 msg = "Missing BGZF EOF marker (possible truncation)"
-                if strict:
-                    raise VCFParseError(msg)
-                warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                raise VCFParseError(msg)
+            if strict:
+                offset = first_size
+                while offset < length:
+                    raw.seek(offset)
+                    size = _bgzf_size(raw)
+                    if size is None:
+                        raise VCFParseError(f"Invalid BGZF block boundary at byte {offset}")
+                    offset += size
+                if offset != length:
+                    raise VCFParseError("Invalid final BGZF block size")
         raw.seek(0)
         with io.TextIOWrapper(
-            gzip.GzipFile(fileobj=raw, mode="rb") if compressed else raw, encoding="utf-8"
+            gzip.GzipFile(fileobj=raw, mode="rb") if compressed else raw,
+            encoding="utf-8",
+            newline="",
         ) as text:
             yield text
 
@@ -68,12 +82,17 @@ def _field_spec(line: str, section: str) -> tuple[str, FieldSpec]:
     if not line.startswith(prefix) or not line.endswith(">"):
         raise VCFParseError(f"Malformed ##{section} declaration")
     body = line[len(prefix) : -1]
+    if body.endswith(","):
+        raise VCFParseError(f"Trailing comma in ##{section}")
+
     fields: dict[str, str] = {}
     offset = 0
     while offset < len(body):
         m = _META_ITEM.match(body, offset)
         if not m or m[1] in fields:
             raise VCFParseError(f"Malformed or duplicate ##{section} attribute")
+        if m[1] == "Description" and not m[2].startswith('"'):
+            raise VCFParseError("Description must be double quoted")
         fields[m[1]] = m[2].strip('"')
         offset = m.end()
     key = fields.get("ID", "")
@@ -99,6 +118,7 @@ def _field_spec(line: str, section: str) -> tuple[str, FieldSpec]:
         if (
             not desc
             or len(set(columns)) != len(columns)
+            or "" in columns
             or not {"Allele", "ALLELE_NUM"}.intersection(columns)
         ):
             raise VCFParseError("Invalid CSQ Format in ##INFO")
@@ -112,6 +132,8 @@ def _read_header(lines: Iterator[tuple[int, str]]) -> VCFHeader:
     version = ""
     reference = None
     for n, raw in lines:
+        if n == 1 and raw.startswith("\ufeff"):
+            raise VCFParseError("UTF-8 BOM is not permitted in VCF")
         line = raw.rstrip("\r\n")
         if line.startswith("##"):
             if line.startswith("##fileformat="):
@@ -164,7 +186,13 @@ def parse_variant_line(line: str, line_num: int = 0, *, header: VCFHeader | None
     alt = () if alts == "." else tuple(alts.split(","))
     if not _BASES.fullmatch(ref) or any(not _ALT.fullmatch(x) for x in alt):
         raise VCFParseError(f"Line {line_num}: invalid REF or ALT")
-    if (len(alt) > 1 and len(alt) != len(set(alt))) or chrom == "." or any(map(str.isspace, chrom)):
+    if any(a.upper() == ref.upper() for a in alt if a.isalpha()):
+        raise VCFParseError(f"Line {line_num}: ALT identical to REF")
+    if (
+        (len(alt) > 1 and len(alt) != len({a.upper() if a.isalpha() else a for a in alt}))
+        or chrom == "."
+        or any(map(str.isspace, chrom))
+    ):
         raise VCFParseError(f"Line {line_num}: invalid CHROM or duplicate ALT")
     q = None
     if qual != ".":
@@ -172,10 +200,29 @@ def parse_variant_line(line: str, line_num: int = 0, *, header: VCFHeader | None
             raise VCFParseError(
                 f"Line {line_num}: invalid QUAL (expected finite non-negative number)"
             )
+        q = q or 0.0
+    for field_name, raw in (("FILTER", filters), ("ID", vid)):
+        if raw == ".":
+            continue
+        tokens = raw.split(";")
+        if (
+            "" in tokens
+            or "." in tokens
+            or len(set(tokens)) != len(tokens)
+            or any(map(str.isspace, raw))
+            or (
+                field_name == "FILTER" and ("0" in tokens or ("PASS" in tokens and len(tokens) > 1))
+            )
+        ):
+            raise VCFParseError(f"Line {line_num}: invalid {field_name}")
     fmt = fields[8] if len(fields) > 8 else None
     if fmt:
         keys = fmt.split(":")
-        if "GT" in keys[1:] or "" in keys or len(keys) != len(set(keys)):
+        if (
+            "GT" in keys[1:]
+            or any(not KEY.fullmatch(k) or k == "1000G" for k in keys)
+            or len(keys) != len(set(keys))
+        ):
             raise VCFParseError(f"Line {line_num}: invalid FORMAT or GT not first")
     return Variant(
         chrom,
@@ -208,8 +255,22 @@ def _validate_value(v: Variant, name: str, value: str | bool, spec: FieldSpec) -
         if token == ".":
             continue
         if (
-            (spec.kind == "Integer" and not re.fullmatch(r"[+-]?[0-9]+", token))
-            or (spec.kind == "Float" and not FLOAT.fullmatch(token))
+            (
+                spec.kind == "Integer"
+                and (
+                    not re.fullmatch(r"[+-]?[0-9]+", token)
+                    or len(token.lstrip("+-")) > 10
+                    or not -2147483640 <= int(token) <= 2147483647
+                )
+            )
+            or (
+                spec.kind == "Float"
+                and (
+                    not FLOAT.fullmatch(token)
+                    or not math.isfinite(number := float(token))
+                    or abs(number) > 3.4028235e38
+                )
+            )
             or (spec.kind == "Character" and len(v.text(token)) != 1)
         ):
             raise v.error(f"Invalid {spec.kind} for {name}")
@@ -220,7 +281,7 @@ def _validate_record(v: Variant, af_field: str) -> None:
         spec = v.header.schema.get(name)
         if spec:
             _validate_value(v, name, value, spec)
-    if v.format_str:
+    if v.format_str and v.format_str != "GT":
         keys = v.format_str.split(":")
         for sample in re.finditer(r"[^\t]+", v.raw_samples):
             values = sample[0].split(":")
@@ -247,6 +308,8 @@ def open_vcf_stream(
 
         def records() -> Iterator[Variant]:
             for n, line in lines:
+                if strict and not line.endswith("\n"):
+                    raise VCFParseError(f"Line {n}: expected LF or CRLF, possible truncated record")
                 if line.startswith("#"):
                     raise VCFParseError(f"Line {n}: repeated header or metadata after #CHROM")
                 item = parse_variant_line(line, n, header=header)
